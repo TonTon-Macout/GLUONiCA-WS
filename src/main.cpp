@@ -9,18 +9,21 @@
     #define SERIAL_NUMBER "PUBLIC"
     #define NAME "GLUONiCA WS"
     #define NETWORK_NAME "GLUONiCA_WS"
-    #define API_OPENWEATHERMAP "апи-ключ" // пока или всегда в разработке 
+    #define API_OPENWEATHERMAP "апи-ключ" // пока или всегда в разработке
+    #define API_WEATHERAPI ""
     #define WIFI_SSID "MY_WIFI_NAME"
     #define WIFI_PASSS "PASSWORD"
     #define RESERV_WIFI_SSID "RESERV_WIFI_NAME"
     #define RESERV_WIFI_PASSS "PASSWORD"
-    #define AP_PASSS "gluonpass" // пароль точки доступа
+    #define AP_PASSS "gluonpass"  // пароль точки доступа
     #define MQTT_PASS "pass_mqtt"
     #define MQTT_USER "login_mqtt"
     #define WEATHER_CITY "МОСКВА"
     #define BUTTON_PIN 25
     #define SERIAL_SPEED 115200
 #endif
+
+
 
 #define DEFAULT_DEBUG Serial  // сериал порт для дебага по умолчанию
 
@@ -39,7 +42,7 @@
     }
 //    \/
 
-#include <ArduinoJson.h>  // https://github.com/bblanchon/ArduinoJson
+#include "GSONCompat.h"  // JSON parsing via GyverLibs/GSON
 #include <ArduinoOTA.h>
 #include <SPI.h>   // Built-in
 #include <WiFi.h>  // Built-in
@@ -129,7 +132,7 @@ struct __attribute__((packed)) SETTINGS {
     bool color_debug = true;  // метки уровня дебага
     bool show_logo_screen = true;
     bool sleep = false;
-    uint16_t sleep_duration = 10;             // минут
+    uint16_t sleep_duration = 30;             // минут
     uint16_t sleep_duration_quiet_mode = 60;  // минут
     bool quiet_mode = true;
     uint32_t start_mute = 79200;  // начало тихого режима секнуд
@@ -138,7 +141,6 @@ struct __attribute__((packed)) SETTINGS {
     // MQTT
     bool mqtt = false;
     bool send_mqtt = false;
-    uint8_t period_mqtt = 5;                 // период отправки данных / минут
     uint8_t count_mqtt = 0;                  // попыток подключения
     char mqtt_server[21] = "192.168.1.128";  //   IP адрес MQTT сервера
     char mqtt_user[16] = MQTT_USER;             //  логин  MQTT сервера
@@ -160,7 +162,7 @@ struct __attribute__((packed)) SETTINGS {
     char Timezone[30] = "MSK-3";  // Choose your time zone from: https://github.com/nayarsystems/posix_tz_db/blob/master/zones.csv
 
     // WEATHER
-    uint8_t weather = 2;  // погода - 0 нет | 1 - openweathermap | 2 -  open-meteo | 3 - met.no
+    uint8_t weather = 2;  // погода - 0 нет | 1 - openweathermap | 2 - open-meteo | 3 - met.no | 4 - 7timer.info | 5 - weatherapi.com
 
     float latitude = 56.13655;
     float longitude = 40.39658;
@@ -220,10 +222,15 @@ struct __attribute__((packed)) SETTINGS {
     uint8_t alert_cpu_temp = 70;  // макс температура процессора
 
     bool extra_debug = false;
-    bool mqtt_send_after_weather = true;
 
     bool show_ip_in_logo_screen = true;
 
+    uint16_t sensor_duration = 5;              // интервал опроса датчиков, обычный режим
+    uint16_t sensor_duration_quiet_mode = 30;  // интервал опроса датчиков, тихий режим
+    bool redraw_only_on_change = false;        // true — перерисовывать только при изменении данных
+
+    // WEATHERAPI.COM
+    char weatherapi_api_key[36] = API_WEATHERAPI;  // ключ API с weatherapi.com
 } settings;
 #include <FileData.h>
 #include <LittleFS.h>
@@ -240,7 +247,7 @@ FileData base(&LittleFS, "/settings.dat", 'B', &settings, sizeof(settings));
 #include <SettingsGyver.h>
 SettingsGyver sett(NAME);
 
-#define MAX_LENGHT_LOG 6000
+#define MAX_LENGHT_LOG 2048
 sets::Logger logger(MAX_LENGHT_LOG);
 
 #include <GTimer.h>
@@ -322,17 +329,16 @@ enum SerialSymbol {
     SIMBOL_ERR = 0x03,
     SIMBOL_CUSTOM = 0x04
 };
+
 class Debug {
    private:
     HardwareSerial& _serial;  // Ссылка на текущий Serial
 
    public:
-    enum DBG_TYPE {
-        DBG_NO = 0,
-        DBG_SERIAL = 1,
-        DBG_LOGGER = 2,
-        DBG_LCD = 3
-    };
+    enum DBG_TYPE { DBG_NO = 0,
+                    DBG_SERIAL = 1,
+                    DBG_LOGGER = 2,
+                    DBG_LCD = 3 };
     enum DBG_LVL {
         DBG_LVL_ALL = 0,      // выводится все что отправляется
         DBG_LVL_INFO = 1,     // выводится только то что отмечено символом (инфо, варнинг, еррор)
@@ -341,9 +347,7 @@ class Debug {
 
     };
     // Конструктор
-    Debug(unsigned long baud, HardwareSerial& serial = DEFAULT_DEBUG) : _serial(serial) {
-        _serial.begin(baud);
-    }
+    Debug(unsigned long baud, HardwareSerial& serial = DEFAULT_DEBUG) : _serial(serial) { _serial.begin(baud); }
 
     // Установка другого Serial порта
     bool setSerial(HardwareSerial& serial, unsigned long baud) {
@@ -361,21 +365,21 @@ class Debug {
             _serial.println(msg);
         } else if (settings.debug == DBG_LOGGER) {
             logger.println(msg);
-            // sett.reload();
+            sett.reload();
         } else if (settings.debug == DBG_LCD) {
-            appendDebugToLCD(msg, true);
+            /* code */
         }
     }
     template <typename T>
-    void println(const T& msg, int16_t format) {
+    void println(const T& msg, int32_t format) {
         if (settings.debug_lvl != DBG_LVL_ALL) return;
         if (settings.debug == DBG_SERIAL) {
             _serial.println(msg, format);
         } else if (settings.debug == DBG_LOGGER) {
             logger.println(msg, format);
-            // sett.reload();
+            sett.reload();
         } else if (settings.debug == DBG_LCD) {
-            appendDebugToLCD(msg, true);
+            /* code */
         }
     }
     void println(const __FlashStringHelper* msg) {
@@ -384,9 +388,9 @@ class Debug {
             _serial.println(msg);
         } else if (settings.debug == DBG_LOGGER) {
             logger.println(msg);
-            // sett.reload();
+            sett.reload();
         } else if (settings.debug == DBG_LCD) {
-            appendDebugToLCD(msg, true);
+            /* code */
         }
     }
     template <typename T>
@@ -396,21 +400,21 @@ class Debug {
             _serial.print(msg);
         } else if (settings.debug == DBG_LOGGER) {
             logger.print(msg);
-            // //sett.reload();
+            // sett.reload();
         } else if (settings.debug == DBG_LCD) {
-            appendDebugToLCD(msg);
+            /* code */
         }
     }
     template <typename T>
-    void print(const T& msg, int16_t format) {
+    void print(const T& msg, int32_t format) {
         if (settings.debug_lvl != DBG_LVL_ALL) return;
         if (settings.debug == DBG_SERIAL) {
             _serial.print(msg, format);
         } else if (settings.debug == DBG_LOGGER) {
             logger.print(msg, format);
-            // //sett.reload();
+            // sett.reload();
         } else if (settings.debug == DBG_LCD) {
-            appendDebugToLCD(msg);
+            /* code */
         }
     }
     void print(const __FlashStringHelper* msg) {
@@ -419,14 +423,14 @@ class Debug {
             _serial.print(msg);
         } else if (settings.debug == DBG_LOGGER) {
             logger.print(msg);
-            // //sett.reload();
+            // sett.reload();
         } else if (settings.debug == DBG_LCD) {
-            appendDebugToLCD(msg);
+            /* code */
         }
     }
 
     // Вывод с текстом и значением
-    void println(const char* text, int16_t value) {
+    void println(const char* text, int32_t value) {
         if (settings.debug_lvl != DBG_LVL_ALL) return;
         if (settings.debug == DBG_SERIAL) {
             char buffer[64];
@@ -436,15 +440,13 @@ class Debug {
             char buffer[64];
             snprintf(buffer, sizeof(buffer), "%s%d", text, value);
             logger.println(buffer);
-            // sett.reload();
+            sett.reload();
         } else if (settings.debug == DBG_LCD) {
-            char buffer[64];
-            snprintf(buffer, sizeof(buffer), "%s%d", text, value);
-            appendDebugToLCD(buffer, true);
+            /* code */
         }
     }
     template <typename T>
-    void println(const char* text, const T& value, int16_t format) {
+    void println(const char* text, const T& value, int32_t format) {
         if (settings.debug_lvl != DBG_LVL_ALL) return;
         if (settings.debug == DBG_SERIAL) {
             char buffer[64];
@@ -470,22 +472,12 @@ class Debug {
                 snprintf(buffer, sizeof(buffer), "%s%ld", text, (long)value);
             }
             logger.println(buffer);
-            // sett.reload();
+            sett.reload();
         } else if (settings.debug == DBG_LCD) {
-            char buffer[64];
-            if (format == HEX) {
-                snprintf(buffer, sizeof(buffer), "%s%lX", text, (unsigned long)value);
-            } else if (format == BIN) {
-                char bin[33];
-                itoa((unsigned long)value, bin, 2);
-                snprintf(buffer, sizeof(buffer), "%s%s", text, bin);
-            } else {
-                snprintf(buffer, sizeof(buffer), "%s%ld", text, (long)value);
-            }
-            appendDebugToLCD(buffer, true);
+            /* code */
         }
     }
-    void println(const __FlashStringHelper* text, int16_t value) {
+    void println(const __FlashStringHelper* text, int32_t value) {
         if (settings.debug_lvl != DBG_LVL_ALL) return;
         if (settings.debug == DBG_SERIAL) {
             char buffer[64];
@@ -495,16 +487,13 @@ class Debug {
             char buffer[64];
             snprintf_P(buffer, sizeof(buffer), PSTR("%S%d"), text, value);
             logger.println(buffer);
-            // sett.reload();
+            sett.reload();
         } else if (settings.debug == DBG_LCD) {
-            char buffer[64];
-            snprintf_P(buffer, sizeof(buffer), PSTR("%S%d"), text, value);
-
-            appendDebugToLCD(buffer, true);
+            /* code */
         }
     }
     template <typename T>
-    void println(const __FlashStringHelper* text, const T& value, int16_t format) {
+    void println(const __FlashStringHelper* text, const T& value, int32_t format) {
         if (settings.debug_lvl != DBG_LVL_ALL) return;
         if (settings.debug == DBG_SERIAL) {
             char buffer[64];
@@ -530,19 +519,9 @@ class Debug {
                 snprintf_P(buffer, sizeof(buffer), PSTR("%S%ld"), text, (long)value);
             }
             logger.println(buffer);
-            // sett.reload();
+            sett.reload();
         } else if (settings.debug == DBG_LCD) {
-            char buffer[64];
-            if (format == HEX) {
-                snprintf_P(buffer, sizeof(buffer), PSTR("%S%lX"), text, (unsigned long)value);
-            } else if (format == BIN) {
-                char bin[33];
-                itoa((unsigned long)value, bin, 2);
-                snprintf_P(buffer, sizeof(buffer), PSTR("%S%s"), text, bin);
-            } else {
-                snprintf_P(buffer, sizeof(buffer), PSTR("%S%ld"), text, (long)value);
-            }
-            appendDebugToLCD(buffer, true);
+            /* code */
         }
     }
     void println(const char* text1, const char* text2) {
@@ -555,11 +534,9 @@ class Debug {
             char buffer[64];
             snprintf(buffer, sizeof(buffer), "%s%s", text1, text2);
             logger.println(buffer);
-            // sett.reload();
+            sett.reload();
         } else if (settings.debug == DBG_LCD) {
-            char buffer[64];
-            snprintf(buffer, sizeof(buffer), "%s%s", text1, text2);
-            appendDebugToLCD(buffer, true);
+            /* code */
         }
     }
     void println(const __FlashStringHelper* text1, const __FlashStringHelper* text2) {
@@ -572,11 +549,9 @@ class Debug {
             char buffer[64];
             snprintf_P(buffer, sizeof(buffer), PSTR("%S%S"), text1, text2);
             logger.println(buffer);
-            // sett.reload();
+            sett.reload();
         } else if (settings.debug == DBG_LCD) {
-            char buffer[64];
-            snprintf_P(buffer, sizeof(buffer), PSTR("%S%S"), text1, text2);
-            appendDebugToLCD(buffer, true);
+            /* code */
         }
     }
     void println(const char* text1, const char* text2, const char* text3) {
@@ -589,11 +564,9 @@ class Debug {
             char buffer[64];
             snprintf(buffer, sizeof(buffer), "%s%s%s", text1, text2, text3);
             logger.println(buffer);
-            // sett.reload();
+            sett.reload();
         } else if (settings.debug == DBG_LCD) {
-            char buffer[64];
-            snprintf(buffer, sizeof(buffer), "%s%s%s", text1, text2, text3);
-            appendDebugToLCD(buffer, true);
+            /* code */
         }
     }
     void println(const __FlashStringHelper* text1, const __FlashStringHelper* text2, const __FlashStringHelper* text3) {
@@ -606,11 +579,9 @@ class Debug {
             char buffer[64];
             snprintf_P(buffer, sizeof(buffer), PSTR("%S%S%S"), text1, text2, text3);
             logger.println(buffer);
-            // sett.reload();
+            sett.reload();
         } else if (settings.debug == DBG_LCD) {
-            char buffer[64];
-            snprintf_P(buffer, sizeof(buffer), PSTR("%S%S%S"), text1, text2, text3);
-            appendDebugToLCD(buffer, true);
+            /* code */
         }
     }
 
@@ -619,14 +590,13 @@ class Debug {
     template <typename T>
     void println(SerialSymbol symbol, const T& msg) {
         // проверяем уровни дебага
-        if (settings.debug_lvl == DBG_LVL_ALL)
-            ;
-        else if (settings.debug_lvl == DBG_LVL_INFO) {
+        if (settings.debug_lvl == DBG_LVL_ALL) {
+        } else if (settings.debug_lvl == DBG_LVL_INFO) {
             if (symbol < SIMBOL_INFO) return;
         } else if (settings.debug_lvl == DBG_LVL_WARNING) {
-            if (symbol < SIMBOL_WAR || symbol == SIMBOL_CUSTOM) return;
+            if (symbol < SIMBOL_WAR) return;
         } else if (settings.debug_lvl == DBG_LVL_ERROR) {
-            if (symbol < SIMBOL_ERR || symbol == SIMBOL_CUSTOM) return;
+            if (symbol < SIMBOL_ERR) return;
         }
 
         if (settings.debug == DBG_SERIAL) {
@@ -642,29 +612,26 @@ class Debug {
                     logger.print("warn:");
                 else if (symbol == SIMBOL_ERR && settings.color_debug) {
                     logger.print("err:");
-                    // updt_time();
+                    updt_time();
                     String _time = String(hour) + ":" + (minute > 9 ? String(minute) : "0" + String(minute));
                     logger.print("[" + _time + "] ");
                 }
             }
             logger.println(msg);
-            if (settings.color_debug && (symbol == SIMBOL_ERR || symbol == SIMBOL_WAR)) sett.reload();
-            // sett.reload();
+            sett.reload();
         } else if (settings.debug == DBG_LCD) {
-            appendDebugToLCD(msg, true);
         }
     }
     template <typename T>
     void println(SerialSymbol symbol, const T& msg, int format) {
         // проверяем уровни дебага
-        if (settings.debug_lvl == DBG_LVL_ALL)
-            ;
-        else if (settings.debug_lvl == DBG_LVL_INFO) {
+        if (settings.debug_lvl == DBG_LVL_ALL) {
+        } else if (settings.debug_lvl == DBG_LVL_INFO) {
             if (symbol < SIMBOL_INFO) return;
         } else if (settings.debug_lvl == DBG_LVL_WARNING) {
-            if (symbol < SIMBOL_WAR || symbol == SIMBOL_CUSTOM) return;
+            if (symbol < SIMBOL_WAR) return;
         } else if (settings.debug_lvl == DBG_LVL_ERROR) {
-            if (symbol < SIMBOL_ERR || symbol == SIMBOL_CUSTOM) return;
+            if (symbol < SIMBOL_ERR) return;
         }
 
         if (settings.debug == DBG_SERIAL) {
@@ -679,27 +646,24 @@ class Debug {
                 logger.print("warn:");
             else if (symbol == SIMBOL_ERR && settings.color_debug) {
                 logger.print("err:");
-                // updt_time();
+                updt_time();
                 String _time = String(hour) + ":" + (minute > 9 ? String(minute) : "0" + String(minute));
                 logger.print("[" + _time + "] ");
             }
             logger.println(msg, format);
-            if (settings.color_debug && (symbol == SIMBOL_ERR || symbol == SIMBOL_WAR)) sett.reload();
-            // sett.reload();
+            sett.reload();
         } else if (settings.debug == DBG_LCD) {
-            appendDebugToLCD(msg, true);
         }
     }
     void println(SerialSymbol symbol, const __FlashStringHelper* msg) {
         // проверяем уровни дебага
-        if (settings.debug_lvl == DBG_LVL_ALL)
-            ;
-        else if (settings.debug_lvl == DBG_LVL_INFO) {
+        if (settings.debug_lvl == DBG_LVL_ALL) {
+        } else if (settings.debug_lvl == DBG_LVL_INFO) {
             if (symbol < SIMBOL_INFO) return;
         } else if (settings.debug_lvl == DBG_LVL_WARNING) {
-            if (symbol < SIMBOL_WAR || symbol == SIMBOL_CUSTOM) return;
+            if (symbol < SIMBOL_WAR) return;
         } else if (settings.debug_lvl == DBG_LVL_ERROR) {
-            if (symbol < SIMBOL_ERR || symbol == SIMBOL_CUSTOM) return;
+            if (symbol < SIMBOL_ERR) return;
         }
 
         if (settings.debug == DBG_SERIAL) {
@@ -714,29 +678,26 @@ class Debug {
                 logger.print("warn:");
             else if (symbol == SIMBOL_ERR && settings.color_debug) {
                 logger.print("err:");
-                // updt_time();
+                updt_time();
                 String _time = String(hour) + ":" + (minute > 9 ? String(minute) : "0" + String(minute));
                 logger.print("[" + _time + "] ");
             }
             logger.println(msg);
-            if (settings.color_debug && (symbol == SIMBOL_ERR || symbol == SIMBOL_WAR)) sett.reload();
-            // sett.reload();
+            sett.reload();
         } else if (settings.debug == DBG_LCD) {
-            appendDebugToLCD(msg, true);
         }
     }
     // Вывод с символом + сообщение + сообщение
     template <typename T1, typename T2>
     void println(SerialSymbol symbol, const T1& msg1, const T2& msg2) {
         // проверяем уровни дебага
-        if (settings.debug_lvl == DBG_LVL_ALL)
-            ;
-        else if (settings.debug_lvl == DBG_LVL_INFO) {
+        if (settings.debug_lvl == DBG_LVL_ALL) {
+        } else if (settings.debug_lvl == DBG_LVL_INFO) {
             if (symbol < SIMBOL_INFO) return;
         } else if (settings.debug_lvl == DBG_LVL_WARNING) {
-            if (symbol < SIMBOL_WAR || symbol == SIMBOL_CUSTOM) return;
+            if (symbol < SIMBOL_WAR) return;
         } else if (settings.debug_lvl == DBG_LVL_ERROR) {
-            if (symbol < SIMBOL_ERR || symbol == SIMBOL_CUSTOM) return;
+            if (symbol < SIMBOL_ERR) return;
         }
 
         if (settings.debug == DBG_SERIAL) {
@@ -752,29 +713,25 @@ class Debug {
                 logger.print("warn:");
             else if (symbol == SIMBOL_ERR && settings.color_debug) {
                 logger.print("err:");
-                // updt_time();
+                updt_time();
                 String _time = String(hour) + ":" + (minute > 9 ? String(minute) : "0" + String(minute));
                 logger.print("[" + _time + "] ");
             }
             logger.print(msg1);
             logger.println(msg2);
-            if (settings.color_debug && (symbol == SIMBOL_ERR || symbol == SIMBOL_WAR)) sett.reload();
-            // sett.reload();
+            sett.reload();
         } else if (settings.debug == DBG_LCD) {
-            appendDebugToLCD(msg1);
-            appendDebugToLCD(msg2, true);
         }
     }
     void println(SerialSymbol symbol, const __FlashStringHelper* msg1, const __FlashStringHelper* msg2) {
         // проверяем уровни дебага
-        if (settings.debug_lvl == DBG_LVL_ALL)
-            ;
-        else if (settings.debug_lvl == DBG_LVL_INFO) {
+        if (settings.debug_lvl == DBG_LVL_ALL) {
+        } else if (settings.debug_lvl == DBG_LVL_INFO) {
             if (symbol < SIMBOL_INFO) return;
         } else if (settings.debug_lvl == DBG_LVL_WARNING) {
-            if (symbol < SIMBOL_WAR || symbol == SIMBOL_CUSTOM) return;
+            if (symbol < SIMBOL_WAR) return;
         } else if (settings.debug_lvl == DBG_LVL_ERROR) {
-            if (symbol < SIMBOL_ERR || symbol == SIMBOL_CUSTOM) return;
+            if (symbol < SIMBOL_ERR) return;
         }
 
         if (settings.debug == DBG_SERIAL) {
@@ -790,31 +747,27 @@ class Debug {
                 logger.print("warn:");
             else if (symbol == SIMBOL_ERR && settings.color_debug) {
                 logger.print("err:");
-                // updt_time();
+                updt_time();
                 String _time = String(hour) + ":" + (minute > 9 ? String(minute) : "0" + String(minute));
                 logger.print("[" + _time + "] ");
             }
             logger.print(msg1);
             logger.println(msg2);
-            if (settings.color_debug && (symbol == SIMBOL_ERR || symbol == SIMBOL_WAR)) sett.reload();
-            // sett.reload();
+            sett.reload();
         } else if (settings.debug == DBG_LCD) {
-            appendDebugToLCD(msg1);
-            appendDebugToLCD(msg2, true);
         }
     }
     // Вывод с символом + сообщение + сообщение + сообщение
     template <typename T1, typename T2, typename T3>
     void println(SerialSymbol symbol, const T1& msg1, const T2& msg2, const T3& msg3) {
         // проверяем уровни дебага
-        if (settings.debug_lvl == DBG_LVL_ALL)
-            ;
-        else if (settings.debug_lvl == DBG_LVL_INFO) {
+        if (settings.debug_lvl == DBG_LVL_ALL) {
+        } else if (settings.debug_lvl == DBG_LVL_INFO) {
             if (symbol < SIMBOL_INFO) return;
         } else if (settings.debug_lvl == DBG_LVL_WARNING) {
-            if (symbol < SIMBOL_WAR || symbol == SIMBOL_CUSTOM) return;
+            if (symbol < SIMBOL_WAR) return;
         } else if (settings.debug_lvl == DBG_LVL_ERROR) {
-            if (symbol < SIMBOL_ERR || symbol == SIMBOL_CUSTOM) return;
+            if (symbol < SIMBOL_ERR) return;
         }
 
         if (settings.debug == DBG_SERIAL) {
@@ -830,31 +783,27 @@ class Debug {
                 logger.print("warn:");
             else if (symbol == SIMBOL_ERR && settings.color_debug) {
                 logger.print("err:");
-                // updt_time();
+                updt_time();
                 String _time = String(hour) + ":" + (minute > 9 ? String(minute) : "0" + String(minute));
                 logger.print("[" + _time + "] ");
             }
             logger.print(msg1);
             logger.print(msg2);
             logger.println(msg3);
-            if (settings.color_debug && (symbol == SIMBOL_ERR || symbol == SIMBOL_WAR)) sett.reload();
-            // sett.reload();
+            sett.reload();
         } else if (settings.debug == DBG_LCD) {
-            appendDebugToLCD(msg1);
-            appendDebugToLCD(msg2);
-            appendDebugToLCD(msg3, true);
         }
     }
-    void println(SerialSymbol symbol, const __FlashStringHelper* msg1, const __FlashStringHelper* msg2, const __FlashStringHelper* msg3) {
+    void println(SerialSymbol symbol, const __FlashStringHelper* msg1, const __FlashStringHelper* msg2,
+                 const __FlashStringHelper* msg3) {
         // проверяем уровни дебага
-        if (settings.debug_lvl == DBG_LVL_ALL)
-            ;
-        else if (settings.debug_lvl == DBG_LVL_INFO) {
+        if (settings.debug_lvl == DBG_LVL_ALL) {
+        } else if (settings.debug_lvl == DBG_LVL_INFO) {
             if (symbol < SIMBOL_INFO) return;
         } else if (settings.debug_lvl == DBG_LVL_WARNING) {
-            if (symbol < SIMBOL_WAR || symbol == SIMBOL_CUSTOM) return;
+            if (symbol < SIMBOL_WAR) return;
         } else if (settings.debug_lvl == DBG_LVL_ERROR) {
-            if (symbol < SIMBOL_ERR || symbol == SIMBOL_CUSTOM) return;
+            if (symbol < SIMBOL_ERR) return;
         }
 
         if (settings.debug == DBG_SERIAL) {
@@ -871,34 +820,86 @@ class Debug {
                 logger.print("warn:");
             else if (symbol == SIMBOL_ERR && settings.color_debug) {
                 logger.print("err:");
-                // updt_time();
+                updt_time();
                 String _time = String(hour) + ":" + (minute > 9 ? String(minute) : "0" + String(minute));
                 logger.print("[" + _time + "] ");
             }
             logger.print(msg1);
             logger.print(msg2);
             logger.println(msg3);
-            if (settings.color_debug && (symbol == SIMBOL_ERR || symbol == SIMBOL_WAR)) sett.reload();
-            // sett.reload();
+            sett.reload();
         } else if (settings.debug == DBG_LCD) {
-            appendDebugToLCD(msg1);
-            appendDebugToLCD(msg2);
-            appendDebugToLCD(msg3, true);
         }
     }
 
+    ///////////////////////////////////////////////////////////
+    // Форматированный вывод printf
+    template <typename... Args>
+    void printf(const char* format, Args... args) {
+        if (settings.debug_lvl != DBG_LVL_ALL) return;
+
+        char buffer[256];
+        snprintf(buffer, sizeof(buffer), format, args...);
+
+        if (settings.debug == DBG_SERIAL) {
+            _serial.println(buffer);
+        } else if (settings.debug == DBG_LOGGER) {
+            logger.println(buffer);
+            sett.reload();
+        } else if (settings.debug == DBG_LCD) {
+            // TODO: вывод на LCD
+        }
+    }
+    template <typename... Args>
+    void printf(SerialSymbol symbol, const char* format, Args... args) {
+        // Проверяем уровень отладки
+        if (settings.debug_lvl == DBG_LVL_ALL) {
+        } else if (symbol == SIMBOL_NONE) {
+            return;
+        } else if (settings.debug_lvl == DBG_LVL_INFO) {
+            if (symbol < SIMBOL_INFO) return;
+        } else if (settings.debug_lvl == DBG_LVL_WARNING) {
+            if (symbol < SIMBOL_WAR) return;
+        } else if (settings.debug_lvl == DBG_LVL_ERROR) {
+            if (symbol < SIMBOL_ERR) return;
+        }
+
+        char buffer[256];
+        snprintf(buffer, sizeof(buffer), format, args...);
+
+        if (settings.debug == DBG_SERIAL) {
+            if (settings.color_debug) _serial.write((uint8_t)symbol);
+            _serial.println(buffer);
+        } else if (settings.debug == DBG_LOGGER) {
+            if (settings.color_debug) {
+                if (symbol == SIMBOL_INFO)
+                    logger.print("info:");
+                else if (symbol == SIMBOL_WAR)
+                    logger.print("warn:");
+                else if (symbol == SIMBOL_ERR) {
+                    logger.print("err:");
+
+                    updt_time();
+                    String _time = String(hour) + ":" + (minute > 9 ? String(minute) : "0" + String(minute));
+
+                    logger.print("[" + _time + "] ");
+                }
+            }
+
+            logger.println(buffer);
+            sett.reload();
+        }
+    }
+
+    // ============================================================== //
+    // ============================================================== //
+
     // Оператор для вывода с символом
     template <typename T>
-    void operator()(SerialSymbol symbol, const T& msg) {
-        println(symbol, msg);
-    }
+    void operator()(SerialSymbol symbol, const T& msg) { println(symbol, msg); }
     template <typename T>
-    void operator()(SerialSymbol symbol, const T& msg, int16_t format) {
-        println(symbol, msg, format);
-    }
-    void operator()(SerialSymbol symbol, const __FlashStringHelper* msg) {
-        println(symbol, msg);
-    }
+    void operator()(SerialSymbol symbol, const T& msg, int32_t format) { println(symbol, msg, format); }
+    void operator()(SerialSymbol symbol, const __FlashStringHelper* msg) { println(symbol, msg); }
     template <typename T1, typename T2>
     void operator()(SerialSymbol symbol, const T1& msg1, const T2& msg2) {
         println(symbol, msg1, msg2);
@@ -910,49 +911,39 @@ class Debug {
     void operator()(SerialSymbol symbol, const T1& msg1, const T2& msg2, const T3& msg3) {
         println(symbol, msg1, msg2, msg3);
     }
-    void operator()(SerialSymbol symbol, const __FlashStringHelper* msg1, const __FlashStringHelper* msg2, const __FlashStringHelper* msg3) {
+    void operator()(SerialSymbol symbol, const __FlashStringHelper* msg1, const __FlashStringHelper* msg2,
+                    const __FlashStringHelper* msg3) {
         println(symbol, msg1, msg2, msg3);
     }
 
     // Оператор для вывода без символа
     template <typename T>
-    void operator()(const T& msg) {
-        println(msg);
-    }
+    void operator()(const T& msg) { println(msg); }
     template <typename T>
-    void operator()(const T& msg, int16_t format) {
-        println(msg, format);
-    }
-    void operator()(const __FlashStringHelper* msg) {
-        println(msg);
-    }
-    void operator()(const char* text, int16_t value) {
-        println(text, value);
-    }
+    void operator()(const T& msg, int32_t format) { println(msg, format); }
+    void operator()(const __FlashStringHelper* msg) { println(msg); }
+    void operator()(const char* text, int32_t value) { println(text, value); }
     template <typename T>
-    void operator()(const char* text, const T& value, int16_t format) {
+    void operator()(const char* text, const T& value, int32_t format) { println(text, value, format); }
+    void operator()(const __FlashStringHelper* text, int32_t value) { println(text, value); }
+    template <typename T>
+    void operator()(const __FlashStringHelper* text, const T& value, int32_t format) {
         println(text, value, format);
     }
-    void operator()(const __FlashStringHelper* text, int16_t value) {
-        println(text, value);
-    }
-    template <typename T>
-    void operator()(const __FlashStringHelper* text, const T& value, int16_t format) {
-        println(text, value, format);
-    }
-    void operator()(const char* text1, const char* text2) {
-        println(text1, text2);
-    }
-    void operator()(const __FlashStringHelper* text1, const __FlashStringHelper* text2) {
-        println(text1, text2);
-    }
-    void operator()(const char* text1, const char* text2, const char* text3) {
-        println(text1, text2, text3);
-    }
+    void operator()(const char* text1, const char* text2) { println(text1, text2); }
+    void operator()(const __FlashStringHelper* text1, const __FlashStringHelper* text2) { println(text1, text2); }
+    void operator()(const char* text1, const char* text2, const char* text3) { println(text1, text2, text3); }
     void operator()(const __FlashStringHelper* text1, const __FlashStringHelper* text2, const __FlashStringHelper* text3) {
         println(text1, text2, text3);
     }
+    /*     // Форматированный вывод через DEBUG(...) DEBUG("Heap: %u, largest: %u", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+        template <typename... Args>
+        void operator()(const char* format, Args... args) {
+            printf(format, args...);
+            println("");
+        } */
 };
+
 
 // Вывести в дебаг
 //-
@@ -981,10 +972,189 @@ class Debug {
 // DEBUG.print(F("собрать стро")); DEBUG.println(F("чку"));
 Debug DEBUG(SERIAL_SPEED);
 
+#define HEAP_WARN_FREE (50 * 1024)
+#define HEAP_WARN_LARGEST (24 * 1024)
+#define HEAP_ERROR_FREE (25 * 1024)
+#define HEAP_ERROR_LARGEST (12 * 1024)
+void printHeap(const char* preamble) {
+    const uint32_t freeHeap = ESP.getFreeHeap();
+    const uint32_t minHeap = ESP.getMinFreeHeap();
+    const uint32_t largest = ESP.getMaxAllocHeap();
+
+    uint8_t symbol = SIMBOL_INFO;
+
+    if (freeHeap < HEAP_ERROR_FREE || largest < HEAP_ERROR_LARGEST) {
+        //errors.setError("LOW RAM - Free (Kb)", String(freeHeap / 1024));
+        //errors.setError("LOW RAM - Larg (Kb)", String(largest / 1024));
+        symbol = SIMBOL_ERR;
+    } else if (freeHeap < HEAP_WARN_FREE || largest < HEAP_WARN_LARGEST) {
+        //errors.setError("LOW RAM - Free (Kb)", String(freeHeap / 1024));
+        //errors.setError("LOW RAM - Larg (Kb)", String(largest / 1024));
+        symbol = SIMBOL_WAR;
+    }
+
+    DEBUG.printf("%c%s | Free: %u KB | Min: %u KB | Largest: %u KB\n", symbol, preamble, freeHeap / 1024, minHeap / 1024,
+                 largest / 1024);
+}
 #include <common.h>
 
-bool _setup_ = true;     // в сетап мы или нет
-bool exit_flag = false;  // срочно тикаем // тут безнадобности
+bool _setup_ = true;            // в сетап мы или нет
+bool _countActive = false;      // защита count() от повторного входа
+bool _weatherFetchActive = false;  // защита count() на время получения погоды
+bool exit_flag = false;         // срочно тикаем // тут безнадобности
+
+//==================== RTC-кэши и состояние планировщика ====================//
+struct WeatherRecordCache {
+    int32_t Dt;
+    float lat;
+    float lon;
+    float Temperature;
+    float FeelsLike;
+    float Humidity;
+    float DewPoint;
+    float High;
+    float Low;
+    float Winddir;
+    float Windspeed;
+    float Rainfall;
+    float Snowfall;
+    float Pressure;
+    int32_t Cloudcover;
+    int32_t Visibility;
+    int32_t Sunrise;
+    int32_t Sunset;
+    int32_t Moonrise;
+    int32_t Moonset;
+    int32_t Timezone;
+    float UVI;
+    float PoP;
+    float Precipitation;
+    uint8_t IsDay;
+    char Icon[16];
+    char Trend[8];
+};
+
+struct WeatherCache {
+    WeatherRecordCache conditions[1];
+    WeatherRecordCache forecast[max_readings];
+    WeatherRecordCache daily[max_dayly_readings];
+};
+
+struct SensorCache {
+    int8_t bmep_temp;
+    int8_t bmep_hum;
+    uint16_t bme_press;
+    int8_t sht_temp;
+    int8_t sht_hum;
+    int8_t scd40_temp;
+    int8_t scd40_hum;
+    int16_t scd40_co2;
+    int8_t aht_temp;
+    int8_t aht_hum;
+    uint16_t pm1_0;
+    uint16_t pm2_5;
+    uint16_t pm10;
+    int8_t mqtt_count;
+    float mqtt_temperature;
+    float mqtt_humidity;
+    int16_t mqtt_pressure;
+    int16_t mqtt_co2;
+    int16_t mqtt_voc;
+    int16_t mqtt_pm1;
+    int16_t mqtt_pm25;
+    int16_t mqtt_pm10;
+    bool mqtt_connected;
+    bool owm_weather_connected;
+    int16_t owm_weather_error;
+    bool om_weather_connected;
+    int16_t om_weather_error;
+};
+
+RTC_DATA_ATTR WeatherCache rtc_weather_cache;
+RTC_DATA_ATTR SensorCache rtc_sensor_cache;
+RTC_DATA_ATTR uint32_t rtc_since_weather_s = 0;
+RTC_DATA_ATTR uint32_t rtc_since_sensor_s = 0;
+RTC_DATA_ATTR uint32_t rtc_sleep_seconds = 0;
+RTC_DATA_ATTR bool rtc_schedule_valid = false;
+RTC_DATA_ATTR uint32_t rtc_display_hash = 0;
+RTC_DATA_ATTR bool rtc_display_hash_valid = false;
+RTC_DATA_ATTR bool rtc_weather_error = false;
+
+unsigned long lastWeatherMillis = 0;
+unsigned long lastSensorMillis = 0;
+
+void cacheRecordTo(const Forecast_record_type& src, WeatherRecordCache& dst) {
+    memset(&dst, 0, sizeof(dst));
+    dst.Dt = src.Dt;
+    dst.lat = src.lat;
+    dst.lon = src.lon;
+    dst.Temperature = src.Temperature;
+    dst.FeelsLike = src.FeelsLike;
+    dst.Humidity = src.Humidity;
+    dst.DewPoint = src.DewPoint;
+    dst.High = src.High;
+    dst.Low = src.Low;
+    dst.Winddir = src.Winddir;
+    dst.Windspeed = src.Windspeed;
+    dst.Rainfall = src.Rainfall;
+    dst.Snowfall = src.Snowfall;
+    dst.Pressure = src.Pressure;
+    dst.Cloudcover = src.Cloudcover;
+    dst.Visibility = src.Visibility;
+    dst.Sunrise = src.Sunrise;
+    dst.Sunset = src.Sunset;
+    dst.Moonrise = src.Moonrise;
+    dst.Moonset = src.Moonset;
+    dst.Timezone = src.Timezone;
+    dst.UVI = src.UVI;
+    dst.PoP = src.PoP;
+    dst.Precipitation = src.Precipitation;
+    dst.IsDay = src.IsDay ? 1 : 0;
+    strlcpy(dst.Icon, src.Icon.c_str(), sizeof(dst.Icon));
+    strlcpy(dst.Trend, src.Trend.c_str(), sizeof(dst.Trend));
+}
+
+void cacheRecordFrom(const WeatherRecordCache& src, Forecast_record_type& dst) {
+    dst.Dt = src.Dt;
+    dst.lat = src.lat;
+    dst.lon = src.lon;
+    dst.Temperature = src.Temperature;
+    dst.FeelsLike = src.FeelsLike;
+    dst.Humidity = src.Humidity;
+    dst.DewPoint = src.DewPoint;
+    dst.High = src.High;
+    dst.Low = src.Low;
+    dst.Winddir = src.Winddir;
+    dst.Windspeed = src.Windspeed;
+    dst.Rainfall = src.Rainfall;
+    dst.Snowfall = src.Snowfall;
+    dst.Pressure = src.Pressure;
+    dst.Cloudcover = src.Cloudcover;
+    dst.Visibility = src.Visibility;
+    dst.Sunrise = src.Sunrise;
+    dst.Sunset = src.Sunset;
+    dst.Moonrise = src.Moonrise;
+    dst.Moonset = src.Moonset;
+    dst.Timezone = src.Timezone;
+    dst.UVI = src.UVI;
+    dst.PoP = src.PoP;
+    dst.Precipitation = src.Precipitation;
+    dst.IsDay = src.IsDay != 0;
+    dst.Icon = src.Icon;
+    dst.Trend = src.Trend;
+}
+
+void saveWeatherCache() {
+    cacheRecordTo(WxConditions[0], rtc_weather_cache.conditions[0]);
+    for (int i = 0; i < max_readings; i++) cacheRecordTo(WxForecast[i], rtc_weather_cache.forecast[i]);
+    for (int i = 0; i < max_dayly_readings; i++) cacheRecordTo(Daily[i], rtc_weather_cache.daily[i]);
+}
+
+void restoreWeatherCache() {
+    cacheRecordFrom(rtc_weather_cache.conditions[0], WxConditions[0]);
+    for (int i = 0; i < max_readings; i++) cacheRecordFrom(rtc_weather_cache.forecast[i], WxForecast[i]);
+    for (int i = 0; i < max_dayly_readings; i++) cacheRecordFrom(rtc_weather_cache.daily[i], Daily[i]);
+}
 
 void updt_time() {
     char day_output[60];
@@ -1149,12 +1319,31 @@ void wait_disp(uint16_t _delay) {
 }
 
 //=========================================================================================//
+volatile uint8_t lastWifiDisconnectReason = 0;
+volatile uint32_t wifiDisconnectEventCount = 0;
+
+void onWifiNetworkEvent(arduino_event_id_t event, arduino_event_info_t info) {
+    if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+        uint8_t reason = info.wifi_sta_disconnected.reason;
+        // WiFi.disconnect() перед новой попыткой сам генерирует STA_LEAVING.
+        // Это событие приходит асинхронно и иначе обрывает только что начатую попытку.
+        if (reason == WIFI_REASON_STA_LEAVING) return;
+        lastWifiDisconnectReason = reason;
+        wifiDisconnectEventCount++;
+    }
+}
+
 class WiFiConnector {
    private:
     const int16_t ATTEMPT_DELAY = 500;                   // ms
     const unsigned long CHECK_INTERVAL = 5 * 60 * 1000;  // 5 минут в миллисекундах
+    const uint8_t CONNECT_RETRIES = 3;                   // попыток подключения к одной сети
+    const uint8_t SCAN_RETRIES = 4;                      // попыток сканирования сетей
     unsigned long lastCheckTime = 0;
     bool isAPMode = false;
+    bool eventCallbackRegistered = false;
+    bool tickActive = false;
+    bool reconnectEvent = false;
     String current_ssid;
 
     int8_t wifiError = -2;        // -2 - небыыло действий | -1 - подключение | 0 - ок | 1 - нет такой сети | 2 - не тот пароль | 3 - режим станции всегда
@@ -1165,27 +1354,267 @@ class WiFiConnector {
     unsigned long lastActivityTime = 0;           // время последней "активности"
     bool timeoutCounting = false;                 // таймер запущен?
 
-    bool tryConnect(const char* ssid, const char* password, bool reserv = false) {
-        DEBUG(SIMBOL_INFO, "[WIFI] Пытаемся подключиться...");  //, ssid
-        reserv ? setReservError(WIFI_ERR_CONNECTION) : setError(WIFI_ERR_CONNECTION);
-        // menu.refresh();
-        // drawSettings();
-        current_ssid = ssid;
+    const char* wifiStatusText(wl_status_t status) {
+        switch (status) {
+            case WL_IDLE_STATUS: return "WL_IDLE_STATUS";
+            case WL_NO_SSID_AVAIL: return "WL_NO_SSID_AVAIL";
+            case WL_CONNECTED: return "WL_CONNECTED";
+            case WL_CONNECT_FAILED: return "WL_CONNECT_FAILED";
+            case WL_CONNECTION_LOST: return "WL_CONNECTION_LOST";
+            case WL_DISCONNECTED: return "WL_DISCONNECTED";
+            default: return "WL_UNKNOWN";
+        }
+    }
 
-        WiFi.begin(ssid, password);
-        int16_t attempts = 0;
+    String scanErrorText(int16_t n) {
+        switch (n) {
+            case WIFI_SCAN_FAILED: return "не удалось выполнить сканирование (WIFI_SCAN_FAILED)";
+            case WIFI_SCAN_RUNNING: return "сканирование ещё выполняется (WIFI_SCAN_RUNNING)";
+            default: return "неизвестная ошибка сканирования";
+        }
+    }
 
-        while (WiFi.status() != WL_CONNECTED && attempts < MAX_ATTEMPTS) {
-            wait_disp(ATTEMPT_DELAY);
-            attempts++;
+    const char* authModeText(wifi_auth_mode_t mode) {
+        switch (mode) {
+            case WIFI_AUTH_OPEN: return "OPEN";
+            case WIFI_AUTH_WEP: return "WEP";
+            case WIFI_AUTH_WPA_PSK: return "WPA_PSK";
+            case WIFI_AUTH_WPA2_PSK: return "WPA2_PSK";
+            case WIFI_AUTH_WPA_WPA2_PSK: return "WPA_WPA2_PSK";
+            case WIFI_AUTH_WPA2_ENTERPRISE: return "WPA2_ENTERPRISE";
+            case WIFI_AUTH_WPA3_PSK: return "WPA3_PSK";
+            case WIFI_AUTH_WPA2_WPA3_PSK: return "WPA2_WPA3_PSK";
+            case WIFI_AUTH_WAPI_PSK: return "WAPI_PSK";
+            default: return "UNKNOWN";
+        }
+    }
+
+    void prepareStaForScanAndConnect() {
+        // Энергосбережение Wi-Fi на ESP32 ухудшает стабильность сканирования
+        // и подключения на части плат.
+        WiFi.setSleep(false);
+        // Полный скан всех каналов при подключении надёжнее FAST_SCAN:
+        // драйвер не остановится на первом попавшемся канале/сети.
+        WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+        WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+        // Разрешаем WPA/WPA2/WPA3 (по умолчанию порог — только WPA2+).
+        WiFi.setMinSecurity(WIFI_AUTH_WPA_PSK);
+    }
+
+    String disconnectReasonText(uint8_t reason) {
+        if (reason == 0) return "нет данных";
+        return String((int)reason) + " " + String(WiFi.disconnectReasonName((wifi_err_reason_t)reason));
+    }
+
+    // Точно определить неверный пароль можно только по ошибке аутентификации.
+    // Таймаут рукопожатия может быть вызван и слабым сигналом, поэтому к нему
+    // относится как к ошибке подключения и пробуем ещё раз.
+    bool isPasswordError(uint8_t reason) {
+        return reason == WIFI_REASON_AUTH_FAIL || reason == WIFI_REASON_802_1X_AUTH_FAILED;
+    }
+
+    bool isNetworkNotFound(wl_status_t status, uint8_t reason) {
+        return status == WL_NO_SSID_AVAIL || reason == WIFI_REASON_NO_AP_FOUND;
+    }
+
+    void ensureEventCallback() {
+        if (eventCallbackRegistered) return;
+        WiFi.onEvent(static_cast<WiFiEventFuncCb>(onWifiNetworkEvent), ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+        eventCallbackRegistered = true;
+    }
+
+    struct ScanTargets {
+        bool primaryFound = false;
+        bool reserveFound = false;
+        int16_t lastNetworkCount = 0;
+        int32_t primaryChannel = 0;
+        int32_t reserveChannel = 0;
+        int32_t primaryRssi = -127;
+        int32_t reserveRssi = -127;
+        uint8_t primaryBssid[6] = {0};
+        uint8_t reserveBssid[6] = {0};
+    };
+
+    ScanTargets scanConfiguredNetworks() {
+        ScanTargets result;
+        for (uint8_t attempt = 1; attempt <= SCAN_RETRIES; attempt++) {
+            // Обычно активный скан, но одна попытка пассивная: если радио
+            // нестабильно передаёт probe-запросы, пассивный приём маяков
+            // чаще находит сеть.
+            bool passive = (attempt == 3);
+            DEBUG(SIMBOL_INFO, "[WIFI] Сканируем сети (попытка " + String(attempt) + "/" + String(SCAN_RETRIES) + (passive ? ", пассивный скан)" : ", активный скан)"));
+            int16_t n = WiFi.scanNetworks(false, true, passive, 300);
+            result.lastNetworkCount = n;
+
+            if (n > 0) {
+                DEBUG(SIMBOL_INFO, "[WIFI] Найдено сетей: ", n);
+                for (int16_t i = 0; i < n; i++) {
+                    String foundSSID = WiFi.SSID(i);
+                    int32_t rssi = WiFi.RSSI(i);
+                    int32_t channel = WiFi.channel(i);
+                    wifi_auth_mode_t auth = WiFi.encryptionType(i);
+                    uint8_t bssid[6] = {0};
+                    WiFi.BSSID(i, bssid);
+                    DEBUG(SIMBOL_INFO, "[WIFI]   [" + String(i) + "] SSID: " + foundSSID + " | RSSI: " + String(rssi) + " dBm | Канал: " + String(channel) + " | BSSID: " + WiFi.BSSIDstr(i));
+
+                    if (settings.ssid[0] && foundSSID == settings.ssid &&
+                        (!result.primaryFound || rssi > result.primaryRssi)) {
+                        result.primaryFound = true;
+                        result.primaryRssi = rssi;
+                        result.primaryChannel = channel;
+                        memcpy(result.primaryBssid, bssid, 6);
+                        DEBUG(SIMBOL_INFO, "[WIFI] Основная сеть найдена, канал: " + String(channel) + ", сигнал: " + String(rssi) + " dBm, защита: ", authModeText(auth));
+                    }
+                    if (settings.ssid_reserv[0] && foundSSID == settings.ssid_reserv &&
+                        (!result.reserveFound || rssi > result.reserveRssi)) {
+                        result.reserveFound = true;
+                        result.reserveRssi = rssi;
+                        result.reserveChannel = channel;
+                        memcpy(result.reserveBssid, bssid, 6);
+                        DEBUG(SIMBOL_INFO, "[WIFI] Резервная сеть найдена, канал: " + String(channel) + ", сигнал: " + String(rssi) + " dBm, защита: ", authModeText(auth));
+                    }
+                }
+                WiFi.scanDelete();
+
+                if (result.primaryFound || result.reserveFound) {
+                    return result;
+                }
+
+                // Список сетей получен, но нужных сетей в нём нет. Повторять скан
+                // не будем — ниже всё равно пробуем подключиться напрямую.
+                DEBUG(SIMBOL_WAR, "[WIFI] Нужных сетей в списке нет — пробуем подключиться напрямую");
+                return result;
+            }
+
+            WiFi.scanDelete();
+            if (n == 0) {
+                DEBUG(SIMBOL_ERR, "[WIFI] Сети не найдены (n = 0)");
+            } else {
+                DEBUG(SIMBOL_ERR, "[WIFI] Ошибка сканирования: ", scanErrorText(n) + " (n = " + String(n) + ")");
+            }
+            DEBUG(SIMBOL_ERR, "[WIFI]   Режим WiFi (WiFi.getMode()): ", String(WiFi.getMode()));
+            DEBUG(SIMBOL_ERR, "[WIFI]   Статус WiFi (WiFi.status()): ", String(WiFi.status()));
+            DEBUG(SIMBOL_ERR, "[WIFI]   IP STA: " + WiFi.localIP().toString() + " | IP AP: " + WiFi.softAPIP().toString());
+
+            if (attempt < SCAN_RETRIES) delay(500);
+        }
+        return result;
+    }
+
+    bool connectConfiguredNetworks() {
+        prepareStaForScanAndConnect();
+        ScanTargets scan = scanConfiguredNetworks();
+
+        const bool primaryConfigured = settings.ssid[0] != '\0';
+        const bool reserveConfigured = settings.ssid_reserv[0] != '\0';
+
+        // Порядок берём из настроек, но если скан нашёл только одну сеть —
+        // начинаем с неё.
+        bool primaryFirst = !settings.switchWifi;
+        if (primaryConfigured && !reserveConfigured) {
+            primaryFirst = true;
+        } else if (!primaryConfigured && reserveConfigured) {
+            primaryFirst = false;
+        } else if (scan.primaryFound && !scan.reserveFound) {
+            primaryFirst = true;
+        } else if (!scan.primaryFound && scan.reserveFound) {
+            primaryFirst = false;
         }
 
-        if (WiFi.status() == WL_CONNECTED) {
+        if (scan.lastNetworkCount <= 0) {
+            DEBUG(SIMBOL_WAR, "[WIFI] Скан не дал списка сетей (n = " + String(scan.lastNetworkCount) + ") — пробуем обе сети напрямую");
+        }
+
+        DEBUG(SIMBOL_INFO, "[WIFI] Пробуем сети по порядку: ", primaryFirst ? "основная → резервная" : "резервная → основная");
+
+        bool connected = false;
+        if (primaryFirst) {
+            if (primaryConfigured) connected = tryConnect(settings.ssid, settings.password, false, scan.primaryFound, scan.primaryChannel, scan.primaryBssid);
+            if (!connected && reserveConfigured) connected = tryConnect(settings.ssid_reserv, settings.password_reserv, true, scan.reserveFound, scan.reserveChannel, scan.reserveBssid);
+        } else {
+            if (reserveConfigured) connected = tryConnect(settings.ssid_reserv, settings.password_reserv, true, scan.reserveFound, scan.reserveChannel, scan.reserveBssid);
+            if (!connected && primaryConfigured) connected = tryConnect(settings.ssid, settings.password, false, scan.primaryFound, scan.primaryChannel, scan.primaryBssid);
+        }
+
+        if (!primaryConfigured && !reserveConfigured) {
+            setError(WIFI_ERR_SSID);
+            setReservError(WIFI_ERR_SSID);
+        }
+
+        return connected;
+    }
+
+    bool tryConnect(const char* ssid, const char* password, bool reserv = false, bool scanned = false, int32_t scannedChannel = 0, const uint8_t* scannedBssid = nullptr) {
+        DEBUG(SIMBOL_INFO, "[WIFI] Пытаемся подключиться к сети: ", ssid);
+        reserv ? setReservError(WIFI_ERR_CONNECTION) : setError(WIFI_ERR_CONNECTION);
+        current_ssid = ssid;
+
+        bool connected = false;
+        wl_status_t lastStatus = WL_DISCONNECTED;
+        uint8_t lastReason = 0;
+
+        for (uint8_t attempt = 1; attempt <= CONNECT_RETRIES && !connected; attempt++) {
+            if (attempt > 1) {
+                DEBUG(SIMBOL_INFO, "[WIFI] Повторная попытка подключения (" + String(attempt) + "/" + String(CONNECT_RETRIES) + ") к сети: ", ssid);
+            }
+
+            // Не вызываем WiFi.disconnect() перед WiFi.begin(): после сканирования STA уже
+            // свободна, а лишний disconnect создаёт STA_LEAVING и запускает внутренний
+            // auto-reconnect Arduino, который гоняется с нашей попыткой подключения.
+            lastWifiDisconnectReason = 0;
+            uint32_t eventMark = wifiDisconnectEventCount;
+
+            // Если сеть только что нашёл скан, первые попытки подключаемся
+            // адресно по каналу и BSSID из скана — драйверу не нужно заново
+            // искать AP по всем каналам (на этом этапе и бывал NO_AP_FOUND).
+            // Последняя попытка обычная, на случай смены канала/BSSID роутера.
+            if (scanned && scannedChannel > 0 && scannedBssid != nullptr && attempt < CONNECT_RETRIES) {
+                DEBUG(SIMBOL_INFO, "[WIFI] Подключаемся по данным скана: канал ", String(scannedChannel));
+                WiFi.begin(ssid, password, scannedChannel, scannedBssid);
+            } else {
+                WiFi.begin(ssid, password);
+            }
+
+            int16_t attempts = 0;
+            while (WiFi.status() != WL_CONNECTED && attempts < MAX_ATTEMPTS) {
+                if (wifiDisconnectEventCount != eventMark) break;
+                wait_disp(ATTEMPT_DELAY);
+                attempts++;
+            }
+
+            lastStatus = WiFi.status();
+            // Даём обработчику событий WiFi записать причину отключения
+            for (uint8_t i = 0; i < 20 && lastStatus != WL_CONNECTED && wifiDisconnectEventCount == eventMark; i++) {
+                delay(5);
+            }
+            if (wifiDisconnectEventCount != eventMark) delay(5);
+            lastStatus = WiFi.status();
+            lastReason = lastWifiDisconnectReason;
+
+            if (lastStatus == WL_CONNECTED) {
+                connected = true;
+                break;
+            }
+
+            DEBUG(SIMBOL_ERR, "[WIFI] Попытка " + String(attempt) + "/" + String(CONNECT_RETRIES) +
+                                 " подключиться к сети " + String(ssid) + " не удалась: статус " +
+                                 String((int)lastStatus) + " (" + wifiStatusText(lastStatus) + "), причина " +
+                                 disconnectReasonText(lastReason));
+
+            // Пароль точно неверный — повторять бессмысленно, идём к другой сети
+            if (isPasswordError(lastReason)) break;
+            // Если скан сеть не видел, повторять NO_AP_FOUND бессмысленно.
+            // Если скан её находил, даём ещё попытки — подключение бывает нестабильным.
+            if (isNetworkNotFound(lastStatus, lastReason) && !scanned) break;
+
+            WiFi.disconnect(false, false);
+            wait_disp(ATTEMPT_DELAY);
+        }
+
+        if (connected) {
             DEBUG(SIMBOL_WAR, "[WIFI] Успешно подключились к сети: ", ssid);
             DEBUG(SIMBOL_INFO, "[WIFI] Выданный IP : http://", WiFi.localIP().toString());
 
-            // menu.refresh();
-            // drawSettings();
             sett.reload();
             if (reserv) {
                 connectionAttempts = 0;
@@ -1200,32 +1629,27 @@ class WiFiConnector {
             return true;
         }
 
-        DEBUG(SIMBOL_ERR, "[WIFI] Не удалось подключиться к сети: ", ssid);
-        DEBUG(SIMBOL_ERR, "[WIFI] Неверный пароль!");
-        reserv ? setReservError(WIFI_ERR_PASSSWORD) : setError(WIFI_ERR_PASSSWORD);
-        WiFi.disconnect();
-        // menu.refresh();
-        // drawSettings();
-        sett.reload();
-        return false;
-    }
-
-    bool scanForNetwork(const char* ssid, bool reserv = false) {
-        DEBUG(SIMBOL_INFO, "[WIFI] Сканируем сети для поиска: ", ssid);
-        // menu.refresh();
-        // drawSettings();
-        int16_t n = WiFi.scanNetworks();
-        for (int16_t i = 0; i < n; i++) {
-            if (strcmp(WiFi.SSID(i).c_str(), ssid) == 0) {
-                DEBUG(SIMBOL_INFO, "[WIFI] Сеть найдена");  //, ssid
-
-                return true;
-            }
+        int8_t err = WIFI_ERR_CONNECT_FAILED;
+        if (isPasswordError(lastReason)) {
+            err = WIFI_ERR_PASSSWORD;
+        } else if (isNetworkNotFound(lastStatus, lastReason)) {
+            err = WIFI_ERR_SSID;
         }
-        DEBUG(SIMBOL_ERR, "[WIFI] Сеть ", ssid, " не найдена!");
 
-        reserv ? setReservError(WIFI_ERR_SSID) : setError(WIFI_ERR_SSID);
+        if (err == WIFI_ERR_PASSSWORD) {
+            DEBUG(SIMBOL_ERR, "[WIFI] Не удалось подключиться к сети: ", String(ssid) + " — неверный пароль (" + disconnectReasonText(lastReason) + ")");
+        } else if (err == WIFI_ERR_SSID) {
+            DEBUG(SIMBOL_ERR, "[WIFI] Не удалось подключиться к сети: ", String(ssid) + " — сеть не найдена (" + disconnectReasonText(lastReason) + ")");
+        } else {
+            DEBUG(SIMBOL_ERR, "[WIFI] Не удалось подключиться к сети: ", String(ssid) + " — ошибка подключения (статус " +
+                                                                                String((int)lastStatus) + " " + wifiStatusText(lastStatus) +
+                                                                                ", причина " + disconnectReasonText(lastReason) + ")");
+        }
 
+        WiFi.disconnect(false, false);
+        delay(100);  // даём драйверу завершить disconnect перед попыткой следующей сети
+        reserv ? setReservError(err) : setError(err);
+        sett.reload();
         return false;
     }
 
@@ -1274,7 +1698,8 @@ class WiFiConnector {
         WIFI_ERR_OK = 0,           // подключено
         WIFI_ERR_SSID = 1,         // нет такой сети
         WIFI_ERR_PASSSWORD = 2,    // не тот пароль
-        WIFI_ERR_AP_ALWAYS = 3     //  режим станции всегда
+        WIFI_ERR_AP_ALWAYS = 3,    // режим станции всегда
+        WIFI_ERR_CONNECT_FAILED = 4  // ошибка подключения (не пароль и не отсутствие сети)
     };
 
     WiFiConnector() {}  // Конструктор
@@ -1301,26 +1726,13 @@ class WiFiConnector {
 
         DEBUG("[WIFI] Устанавливаем режим станции");
         WiFi.mode(WIFI_STA);
+        prepareStaForScanAndConnect();
+        delay(300);  // даём STA-радио стабилизироваться после включения
+        ensureEventCallback();
 
-        if (settings.switchWifi) {  // если поменяли сети местами
-            // Проверяем резервную сеть
-            if (scanForNetwork(settings.ssid_reserv, true) && tryConnect(settings.ssid_reserv, settings.password_reserv, true)) {
-                return;
-            }
-            // Проверяем первую сеть
-            if (scanForNetwork(settings.ssid) && tryConnect(settings.ssid, settings.password)) {
-                return;
-            }
-        } else {  // классик, первая - первая, резервная - резервная
-            // Проверяем первую сеть
-            if (scanForNetwork(settings.ssid) && tryConnect(settings.ssid, settings.password)) {
-                return;
-            }
-
-            // Проверяем резервную сеть
-            if (scanForNetwork(settings.ssid_reserv, true) && tryConnect(settings.ssid_reserv, settings.password_reserv, true)) {
-                return;
-            }
+        // Сканируем обе сети за один проход и пробуем подключиться по порядку.
+        if (connectConfiguredNetworks()) {
+            return;
         }
 
         // Если не подключились и AP не NEVER, запускаем точку доступа
@@ -1381,6 +1793,10 @@ class WiFiConnector {
                 return "всегда точка доступа";
                 break;
 
+            case 4:
+                return "ошибка подключения";
+                break;
+
             default:
                 return "критическая ошибка";
                 break;
@@ -1434,14 +1850,26 @@ class WiFiConnector {
                 return "всегда точка доступа";
                 break;
 
+            case 4:
+                return "ошибка подключения";
+                break;
+
             default:
                 return "критическая ошибка";
                 break;
         }
     }
 
+    // Забирает флаг успешного переподключения из AP-режима (вызывается из count()).
+    bool consumeReconnectEvent() {
+        if (!reconnectEvent) return false;
+        reconnectEvent = false;
+        return true;
+    }
+
     void tick() {
-        if (!wifiEnabled) return;
+        if (!wifiEnabled || tickActive) return;
+        tickActive = true;
 
         if (settings.sleep && timeoutCounting && wifiDisableTimeoutMinutes > 0) {
             unsigned long now = millis();
@@ -1449,8 +1877,8 @@ class WiFiConnector {
             unsigned long timeout_ms = wifiDisableTimeoutMinutes * 60UL * 1000UL;
 
             if (elapsed_ms >= timeout_ms) {
-                DEBUG(SIMBOL_WAR, "[WIFI] Таймаут ", wifiDisableTimeoutMinutes,
-                      " мин истёк → Уходим в сон!");
+                DEBUG(SIMBOL_WAR, "[WIFI] Таймаут " + String(wifiDisableTimeoutMinutes) + " мин истёк → Уходим в сон!");
+                tickActive = false;
                 disableWiFi();
                 BeginSleep();
                 return;
@@ -1462,47 +1890,23 @@ class WiFiConnector {
             unsigned long currentTime = millis();
             if (currentTime - lastCheckTime >= CHECK_INTERVAL) {
                 if (connectionAttempts >= MAX_ATTEMPTS) {
-                    DEBUG(SIMBOL_ERR, "[WIFI] Закончились попытки подключения (", MAX_ATTEMPTS, "). Для сброса - нажмите кнопку \"подключиться\" ");
+                    DEBUG(SIMBOL_ERR, "[WIFI] Закончились попытки подключения (" + String(MAX_ATTEMPTS) + "). Для сброса - нажмите кнопку \"подключиться\" ");
                     lastCheckTime = currentTime;
+                    tickActive = false;
                     return;
                 }
 
                 DEBUG(SIMBOL_INFO, "[WIFI] Периодическая проверка доступности сетей");
-                if (!settings.switchWifi) {
-                    // Проверяем первую сеть
-                    if (scanForNetwork(settings.ssid) && tryConnect(settings.ssid, settings.password)) {
-                        isAPMode = false;
-                        WiFi.mode(WIFI_STA);
+                bool reconnected = connectConfiguredNetworks();
 
-                        // DEBUG(SIMBOL_NONE, "[WIFI] Переключились в режим станции");
-                        return;
-                    }
-
-                    // Проверяем резервную сеть
-                    if (scanForNetwork(settings.ssid_reserv, true) && tryConnect(settings.ssid_reserv, settings.password_reserv, true)) {
-                        isAPMode = false;
-                        WiFi.mode(WIFI_STA);
-
-                        // DEBUG(SIMBOL_NONE, "[WIFI] Переключились в режим станции");
-                        return;
-                    }
-                } else {
-                    // Проверяем резервную сеть
-                    if (scanForNetwork(settings.ssid_reserv) && tryConnect(settings.ssid_reserv, settings.password_reserv)) {
-                        isAPMode = false;
-                        WiFi.mode(WIFI_STA);
-
-                        // DEBUG(SIMBOL_NONE, "[WIFI] Переключились в режим станции");
-                        return;
-                    }
-                    // Проверяем первую сеть
-                    if (scanForNetwork(settings.ssid, true) && tryConnect(settings.ssid, settings.password, true)) {
-                        isAPMode = false;
-                        WiFi.mode(WIFI_STA);
-
-                        // DEBUG(SIMBOL_NONE, "[WIFI] Переключились в режим станции");
-                        return;
-                    }
+                if (reconnected) {
+                    isAPMode = false;
+                    WiFi.mode(WIFI_STA);
+                    reconnectEvent = true;
+                    DEBUG(SIMBOL_WAR, "[WIFI] Переподключение успешно, возвращаемся в режим станции");
+                    lastCheckTime = currentTime;
+                    tickActive = false;
+                    return;
                 }
 
                 connectionAttempts++;
@@ -1510,6 +1914,8 @@ class WiFiConnector {
                 lastCheckTime = currentTime;
             }
         }
+
+        tickActive = false;
     }
 
     bool isConnected() {
@@ -1749,6 +2155,8 @@ class Status {
     int16_t om_weather_error = 0;
     String om_weather_error_str = "";
 
+    bool weather_error = false;
+
     // struct tm timeinfo;
 
     // принудительный тихий режим
@@ -1967,8 +2375,16 @@ class Status {
 
                 break;
             case 2:  // OUTSIDE
-                _press = WxConditions[0].Pressure * 0.75006;
-
+                if (WxConditions[0].Pressure > 0.0f) {
+                    _press = WxConditions[0].Pressure * 0.75006f;
+                } else if (settings.bmep_snsr && available_bmep && bme_press > 0) {
+                    // Некоторые источники погоды (например, 7Timer CIVIL) не отдают давление.
+                    _press = bme_press;
+                } else if (mqtt_pressure > 0) {
+                    _press = mqtt_pressure;
+                } else {
+                    _press = 0;
+                }
                 break;
 
             default:
@@ -2277,52 +2693,73 @@ class Status {
     }
 
     bool getWeather() {
+        _weatherFetchActive = true;
+        printHeap("[WEATHER] старт запроса");
+        bool ok = false;
+
         switch (settings.weather) {
             case 0:
                 DEBUG(SIMBOL_ERR, "Получение погоды отключено!");
-
-                updateSensors();
-                return false;
+                weather_error = false;
                 break;
             case 1:
                 DEBUG(SIMBOL_ERR, "[В разработке] Получение погоды от openweathermap.org не работает!");
-
-                updateSensors();
-                return false;
+                weather_error = true;
                 break;
             case 2: {
-                bool ok = getOpenMeteoWeather();
+                ok = getOpenMeteoWeather();
+                weather_error = !ok;
                 if (settings.internet_time == 0 || settings.internet_time == 3) {
                     NTP.end();
                     uint32_t _unix = WxConditions[0].Dt;
                     NTP.setGMT(0);
                     NTP.sync(_unix);
                 }
-
-
-                updateSensors();
-                return ok;
-            } break;
+                break;
+            }
             case 3: {
-                bool ok = getMetNoWeather();
+                ok = getMetNoWeather();
+                weather_error = !ok;
                 if (settings.internet_time == 0 || settings.internet_time == 3) {
                     NTP.end();
                     uint32_t _unix = WxConditions[0].Dt;
                     NTP.setGMT(0);
                     NTP.sync(_unix);
                 }
-
-
-                updateSensors();
-                return ok;
-            } break;
+                break;
+            }
+            case 4: {
+                ok = get7TimerWeather();
+                weather_error = !ok;
+                if (settings.internet_time == 0 || settings.internet_time == 3) {
+                    NTP.end();
+                    uint32_t _unix = WxConditions[0].Dt;
+                    NTP.setGMT(0);
+                    NTP.sync(_unix);
+                }
+                break;
+            }
+            case 5: {
+                ok = getWeatherApiWeather();
+                weather_error = !ok;
+                if (settings.internet_time == 0 || settings.internet_time == 3) {
+                    NTP.end();
+                    uint32_t _unix = WxConditions[0].Dt;
+                    NTP.setGMT(0);
+                    NTP.sync(_unix);
+                }
+                break;
+            }
 
             default:
+                weather_error = true;
                 break;
         }
 
         updateSensors();
-        return false;
+        _weatherFetchActive = false;
+        printHeap("[WEATHER] после запроса");
+        return ok;
     }
     String urlEncode(String str) {
         String encoded = "";
@@ -2382,8 +2819,8 @@ class Status {
 
                     float lat = first["latitude"] | 0.0;
                     float lon = first["longitude"] | 0.0;
-                    String countryStr = first["country"].as<const char*>();  //
-                    String adminStr = first["admin1"].as<const char*>();     //
+                    String countryStr = first["country"].as<String>();  //
+                    String adminStr = first["admin1"].as<String>();     //
 
                     // Проверка на валидные координаты
                     if (lat != 0.0 && lon != 0.0) {
@@ -2402,7 +2839,8 @@ class Status {
                         }
 
                         // === новый город ===
-                        snprintf(settings.last_city_owm[0], sizeof(settings.last_city_owm[0]), "%s", first["name"].as<const char*>());
+                        String foundCity = first["name"].as<String>();
+                        snprintf(settings.last_city_owm[0], sizeof(settings.last_city_owm[0]), "%s", foundCity.c_str());
                         toUpper_Case(settings.last_city_owm[0]);
 
                         //  основной city_om
@@ -2412,7 +2850,7 @@ class Status {
 
                         DEBUG(SIMBOL_NONE, "[GEO] Страна: ", countryStr);
                         DEBUG(SIMBOL_NONE, "[GEO] Регион: ", adminStr);
-                        DEBUG(SIMBOL_INFO, "[GEO] Город: ", settings.last_city_owm[0], " (" + String(first["country_code"].as<const char*>()) + ")");
+                        DEBUG(SIMBOL_INFO, "[GEO] Город: ", settings.last_city_owm[0], " (" + first["country_code"].as<String>() + ")");
                         DEBUG(SIMBOL_NONE, "[GEO] lat: ", String(lat, 6));
                         DEBUG(SIMBOL_NONE, "[GEO] lon: ", String(lon, 6));
 
@@ -2457,7 +2895,7 @@ class Status {
         byte Attempts = 1;
         bool RxWeather = false;
         WiFiClient client;  // wifi client object
-        while (RxWeather == false && Attempts <= 5) {
+        while (RxWeather == false && Attempts <= 2) {
             DEBUG("[WEATHER] Попытка: " + String(Attempts));
             if (RxWeather == false) RxWeather = ReceiveOpenMeteoWeather(client, settings.extra_debug);
             count();
@@ -2476,7 +2914,7 @@ class Status {
         byte Attempts = 1;
         bool RxWeather = false;
         WiFiClient client;  // wifi client object
-        while (RxWeather == false && Attempts <= 5) {
+        while (RxWeather == false && Attempts <= 2) {
             DEBUG("[WEATHER] Попытка: " + String(Attempts));
             if (RxWeather == false) RxWeather = ReceiveMetNoWeather(client, settings.extra_debug);
             count();
@@ -2487,6 +2925,54 @@ class Status {
             ;
         else
             DEBUG(SIMBOL_ERR, "[WEATHER] Ошибка получения погоды ----");
+
+        return RxWeather;
+    }
+    bool get7TimerWeather() {
+        DEBUG(SIMBOL_WAR, "[WEATHER] Получаем погоду от 7timer.info ---");
+        byte Attempts = 1;
+        bool RxWeather = false;
+        WiFiClient client;  // wifi client object
+        while (RxWeather == false && Attempts <= 2) {
+            DEBUG("[WEATHER] Попытка: " + String(Attempts));
+            if (RxWeather == false) RxWeather = Receive7TimerWeather(client, settings.extra_debug);
+            count();
+            Attempts++;
+        }
+
+        if (RxWeather)
+            ;
+        else
+            DEBUG(SIMBOL_ERR, "[WEATHER] Ошибка получения погоды ----");
+
+        return RxWeather;
+    }
+    bool getWeatherApiWeather() {
+        DEBUG(SIMBOL_WAR, "[WEATHER] Получаем погоду от weatherapi.com ---");
+        byte Attempts = 1;
+        bool RxWeather = false;
+        WiFiClient client;  // wifi client object
+        int16_t errCode = 0;
+        String errStr = "";
+        while (RxWeather == false && Attempts <= 2) {
+            DEBUG("[WEATHER] Попытка: " + String(Attempts));
+            if (RxWeather == false)
+                RxWeather = ReceiveWeatherApiWeather(client, settings.extra_debug, errCode, errStr);
+            count();
+            Attempts++;
+        }
+
+        if (RxWeather) {
+            om_weather_error = 0;
+            om_weather_error_str = "";
+        } else {
+            if (errCode == 0) errCode = -1;
+            om_weather_error = errCode;
+            om_weather_error_str = errStr;
+            DEBUG(SIMBOL_ERR, "[WEATHER] Ошибка получения погоды ----");
+            if (om_weather_error_str.length())
+                DEBUG(SIMBOL_ERR, "[WEATHERAPI] ", om_weather_error_str);
+        }
 
         return RxWeather;
     }
@@ -2505,6 +2991,10 @@ class Status {
             available_sht = true;
             sht_temp = sht.getTemperature();
             sht_hum = sht.getHumidity();
+            DEBUG(SIMBOL_WAR, "[SHT] Данные получены!");
+            DEBUG("[SHT] Temp: " + String(sht_temp) + " C");
+            DEBUG("[SHT] Hum: " + String(sht_hum) + " %");
+
         } else {
             sht_temp = -99;
             sht_hum = 0;
@@ -2526,6 +3016,9 @@ class Status {
             available_aht = true;
             aht_temp = aht.readTemperature();
             aht_hum = aht.readHumidity();
+            DEBUG(SIMBOL_WAR, "[AHT] Данные получены!");
+            DEBUG("[AHT] Temp: " + String(aht_temp) + " C");
+            DEBUG("[AHT] Hum: " + String(aht_hum) + " %");
         } else {
             aht_temp = -99;
             aht_hum = 0;
@@ -2540,27 +3033,32 @@ class Status {
         if (!available_bmep || !settings.bmep_snsr) {
             bmep_temp = -99;
             bmep_hum = 0;
-            bme_press - 0;
+            bme_press = 0;
             return false;
         }
 
         int8_t tmp = bme.readTemperature();
         int8_t hum = bme.readHumidity();
-        int16_t press = bme.readPressure();
+        float press = bme.readPressure();
         press = pressureToMmHg(press);
 
         if (hum != 0) {
             available_bmep = true;
             bmep_temp = tmp;
             bmep_hum = hum;
-            bme_press = press;
+            bme_press = (uint16_t)(press + 0.5f);
+            DEBUG(SIMBOL_WAR, "[BME] Данные получены!");
+            
+            DEBUG("[BME] Temp: " + String(bmep_temp) + " C");
+            DEBUG("[BME] Hum: " + String(bmep_hum) + " %");
+            DEBUG("[BME] Press: " + String(bme_press) + " мм рт.ст.");
 
         } else {
             available_bmep = false;
             DEBUG(SIMBOL_ERR, "[SENSOR] Error BME/P - недоступен ");
             bmep_temp = -99;
             bmep_hum = 0;
-            bme_press - 0;
+            bme_press = 0;
         }
 
         return available_bmep;
@@ -2608,9 +3106,9 @@ class Status {
                 scd40_temp = round(co2.getTemperature());
                 scd40_hum = round(co2.getHumidity());
 
-                DEBUG("CO2: " + String(scd40_co2) + " ppm");
-                DEBUG("Temp: " + String(scd40_temp) + " C");
-                DEBUG("Hum: " + String(scd40_hum) + " %");
+                DEBUG("[SCD40] CO2: " + String(scd40_co2) + " ppm");
+                DEBUG("[SCD40] Temp: " + String(scd40_temp) + " C");
+                DEBUG("[SCD40] Hum: " + String(scd40_hum) + " %");
 
                 // Останавливаем периодические измерения
                 co2.stopPeriodicMeasurement();
@@ -2627,6 +3125,79 @@ class Status {
     }
 
 } status;
+
+void saveSensorCache() {
+    rtc_sensor_cache.bmep_temp = status.bmep_temp;
+    rtc_sensor_cache.bmep_hum = status.bmep_hum;
+    rtc_sensor_cache.bme_press = status.bme_press;
+    rtc_sensor_cache.sht_temp = status.sht_temp;
+    rtc_sensor_cache.sht_hum = status.sht_hum;
+    rtc_sensor_cache.scd40_temp = status.scd40_temp;
+    rtc_sensor_cache.scd40_hum = status.scd40_hum;
+    rtc_sensor_cache.scd40_co2 = status.scd40_co2;
+    rtc_sensor_cache.aht_temp = status.aht_temp;
+    rtc_sensor_cache.aht_hum = status.aht_hum;
+    rtc_sensor_cache.pm1_0 = status.pm1_0;
+    rtc_sensor_cache.pm2_5 = status.pm2_5;
+    rtc_sensor_cache.pm10 = status.pm10;
+    rtc_sensor_cache.mqtt_count = status.mqtt_count;
+    rtc_sensor_cache.mqtt_temperature = status.mqtt_temperature;
+    rtc_sensor_cache.mqtt_humidity = status.mqtt_humidity;
+    rtc_sensor_cache.mqtt_pressure = status.mqtt_pressure;
+    rtc_sensor_cache.mqtt_co2 = status.mqtt_co2;
+    rtc_sensor_cache.mqtt_voc = status.mqtt_voc;
+    rtc_sensor_cache.mqtt_pm1 = status.mqtt_pm1;
+    rtc_sensor_cache.mqtt_pm25 = status.mqtt_pm25;
+    rtc_sensor_cache.mqtt_pm10 = status.mqtt_pm10;
+    rtc_sensor_cache.mqtt_connected = status.mqtt_connected;
+    rtc_sensor_cache.owm_weather_connected = status.owm_weather_connected;
+    rtc_sensor_cache.owm_weather_error = status.owm_weather_error;
+    rtc_sensor_cache.om_weather_connected = status.om_weather_connected;
+    rtc_sensor_cache.om_weather_error = status.om_weather_error;
+}
+
+void restoreSensorCache() {
+    status.bmep_temp = rtc_sensor_cache.bmep_temp;
+    status.bmep_hum = rtc_sensor_cache.bmep_hum;
+    status.bme_press = rtc_sensor_cache.bme_press;
+    status.sht_temp = rtc_sensor_cache.sht_temp;
+    status.sht_hum = rtc_sensor_cache.sht_hum;
+    status.scd40_temp = rtc_sensor_cache.scd40_temp;
+    status.scd40_hum = rtc_sensor_cache.scd40_hum;
+    status.scd40_co2 = rtc_sensor_cache.scd40_co2;
+    status.aht_temp = rtc_sensor_cache.aht_temp;
+    status.aht_hum = rtc_sensor_cache.aht_hum;
+    status.pm1_0 = rtc_sensor_cache.pm1_0;
+    status.pm2_5 = rtc_sensor_cache.pm2_5;
+    status.pm10 = rtc_sensor_cache.pm10;
+    status.mqtt_count = rtc_sensor_cache.mqtt_count;
+    status.mqtt_temperature = rtc_sensor_cache.mqtt_temperature;
+    status.mqtt_humidity = rtc_sensor_cache.mqtt_humidity;
+    status.mqtt_pressure = rtc_sensor_cache.mqtt_pressure;
+    status.mqtt_co2 = rtc_sensor_cache.mqtt_co2;
+    status.mqtt_voc = rtc_sensor_cache.mqtt_voc;
+    status.mqtt_pm1 = rtc_sensor_cache.mqtt_pm1;
+    status.mqtt_pm25 = rtc_sensor_cache.mqtt_pm25;
+    status.mqtt_pm10 = rtc_sensor_cache.mqtt_pm10;
+    status.mqtt_connected = rtc_sensor_cache.mqtt_connected;
+    status.owm_weather_connected = rtc_sensor_cache.owm_weather_connected;
+    status.owm_weather_error = rtc_sensor_cache.owm_weather_error;
+    status.om_weather_connected = rtc_sensor_cache.om_weather_connected;
+    status.om_weather_error = rtc_sensor_cache.om_weather_error;
+    status.updateSensors();
+}
+
+uint16_t weatherIntervalMinutes() {
+    uint16_t minutes = status.get_quiet_mode() ? settings.sleep_duration_quiet_mode : settings.sleep_duration;
+    if (minutes < 1) minutes = 1;
+    return minutes;
+}
+
+uint16_t sensorIntervalMinutes() {
+    uint16_t minutes = status.get_quiet_mode() ? settings.sensor_duration_quiet_mode : settings.sensor_duration;
+    if (minutes < 1) minutes = 1;
+    return minutes;
+}
 
 // OTA
 void ota_init() {
@@ -2668,7 +3239,7 @@ void ota_init() {
 
 // NTP
 void ntp_init() {
-    NTP.setHost(settings.ntp_host);
+    NTP.setHost(String(settings.ntp_host));
 
     switch (settings.internet_time) {
         case 0: {  // местное
@@ -2742,6 +3313,7 @@ bool mqtt_init(bool sleep = false) {
     DEBUG(SIMBOL_NONE, "[MQTT] Топик отправки:" + String(settings.mqtt_topic_pub));
     DEBUG(SIMBOL_NONE, "[MQTT] Топик подкиски:" + String(settings.mqtt_topic_sub));
 
+    ha.reserveSensors(10);
     ha.addSensor("Температура", "temp", "°C", "temperature", 1);
     ha.addSensor("Влажность", "hum", "%", "humidity");
     ha.addSensor("Давление", "press", "mmHg", "pressure");
@@ -2824,9 +3396,10 @@ bool mqtt_init(bool sleep = false) {
     return ok;
 }
 bool sendMqttData() {
-    if (!settings.mqtt || !(WIFI)) return false;
+    if (!settings.mqtt || !settings.send_mqtt || !(WIFI)) return false;
     DEBUG(SIMBOL_WAR, "[MQTT] Отправка данных ---");
-    return ha.sendState([](JsonDocument& doc) {
+    printHeap("[MQTT] перед отправкой");
+    bool ok = ha.sendState([](gson::Str& doc) {
         doc["temp"] = status.get_temp();
         doc["hum"] = status.get_hum();
 
@@ -2835,6 +3408,8 @@ bool sendMqttData() {
         doc["random"] = random(2000);
         // doc["last_seen"] = NTP.getUnix();
     });
+    printHeap("[MQTT] после отправки");
+    return ok;
 }
 
 //=========================================================================================//
@@ -3158,7 +3733,12 @@ class Gluonica {
     // #########################################################################################
     void drawHeadingSection() {
         u8g2Fonts.setFont(medium_gluon_font);
-        drawString(4, 0, time_str + "  " + settings.city_om, LEFT);
+        int16_t x = 4;
+        if (status.weather_error) {
+            display.fillCircle(4, 4, 3, GxEPD_RED);
+            x = 12;
+        }
+        drawString(x, 0, time_str + "  " + settings.city_om, LEFT);
         drawString(SCREEN_WIDTH, 0, date_str, RIGHT);
     }
     // #########################################################################################
@@ -3456,8 +4036,10 @@ class Gluonica {
     }
     // #########################################################################################
     void drawPressureAndTrend(int x, int y, uint16_t pressure, String slope) {
-        String text = String(pressure) + " мм";
+        bool hasPressure = pressure > 0;
+        String text = hasPressure ? String(pressure) + " мм" : String("--");
         drawString(x, y, text, CENTER);
+        if (!hasPressure) return;
 
         uint16_t w = u8g2Fonts.getUTF8Width(text.c_str());
 
@@ -4365,6 +4947,74 @@ class Gluonica {
     }
 
 } gluon;
+
+//==================== Снимок экрана и перерисовка ====================//
+struct DisplaySnapshot {
+    char date[64];
+    uint8_t night_state;
+    uint8_t weather_error;
+    int8_t inside_temp;
+    int8_t inside_hum;
+    uint16_t inside_press;
+    uint16_t inside_co2;
+    WeatherRecordCache weather[1];
+    WeatherRecordCache forecast[max_readings];
+    WeatherRecordCache daily[max_dayly_readings];
+};
+
+uint32_t fnv1aHash(const uint8_t* data, size_t len) {
+    uint32_t hash = 2166136261UL;
+    for (size_t i = 0; i < len; i++) {
+        hash ^= data[i];
+        hash *= 16777619UL;
+    }
+    return hash;
+}
+
+uint32_t displaySnapshotHash() {
+    static DisplaySnapshot snap;
+    memset(&snap, 0, sizeof(snap));
+    strlcpy(snap.date, date_str.c_str(), sizeof(snap.date));
+    time_t now = NTP.getUnix();
+    if (now >= WxConditions[0].Sunrise && now < WxConditions[0].Sunset)
+        snap.night_state = 0;
+    else if (now >= WxConditions[0].Sunset)
+        snap.night_state = 1;
+    else
+        snap.night_state = 2;
+    snap.weather_error = status.weather_error ? 1 : 0;
+    snap.inside_temp = status.get_temp();
+    snap.inside_hum = status.get_hum();
+    snap.inside_press = status.get_press();
+    snap.inside_co2 = status.get_co2();
+    cacheRecordTo(WxConditions[0], snap.weather[0]);
+    snap.weather[0].Dt = 0;
+    for (int i = 0; i < max_readings; i++) {
+        cacheRecordTo(WxForecast[i], snap.forecast[i]);
+        snap.forecast[i].Dt = 0;
+    }
+    for (int i = 0; i < max_dayly_readings; i++) {
+        cacheRecordTo(Daily[i], snap.daily[i]);
+        snap.daily[i].Dt = 0;
+    }
+    return fnv1aHash(reinterpret_cast<const uint8_t*>(&snap), sizeof(snap));
+}
+
+void displayUpdate(bool force = false) {
+    updt_time();
+    uint32_t hash = displaySnapshotHash();
+    bool changed = !rtc_display_hash_valid || hash != rtc_display_hash;
+    if (!force && settings.redraw_only_on_change && !changed) {
+        DEBUG(SIMBOL_INFO, "[DISPLAY] Данные не изменились, перерисовка пропущена");
+        return;
+    }
+    printHeap("[DISPLAY] перед отрисовкой");
+    gluon.Display();
+    rtc_display_hash = hash;
+    rtc_display_hash_valid = true;
+    printHeap("[DISPLAY] после отрисовки");
+}
+
 void appendDebugToLCD(const __FlashStringHelper* msg, bool new_line) {
     //  gluon.appendDebug(msg, new_line);
 }
@@ -4527,7 +5177,10 @@ String generateWeatherHTML() {
     html.replace("%WIND%", w_text);
 
     w_text = status.get_press();
-    w_text += "мм.рт.ст.";
+    if (status.get_press() > 0)
+        w_text += "мм.рт.ст.";
+    else
+        w_text = "н/д";
     // DEBUG(SIMBOL_CUSTOM, "PRESSURE w_text: ", w_text);
     html.replace("%PRESSURE%", w_text);
 
@@ -4602,6 +5255,23 @@ class BUILD_UI {
         show_notif = true;
     }
     void confReset() {
+    }
+
+    void reload(sets::Builder& b) {
+        if (b.Button("Обновить")) {
+            static unsigned long lastCallTime = 0;
+            if (millis() - lastCallTime < 2000) {
+                alert("Слишком часто");
+                return;
+            } else {
+                notif("OK");
+                printHeap("Куча");
+                b.reload();
+            }
+            lastCallTime = millis();
+            //lcd_print = true;
+            b.reload();
+        }
     }
 
     void printDebugInfo() {
@@ -4719,12 +5389,25 @@ class BUILD_UI {
                 DEBUG(SIMBOL_INFO, "Город: ", settings.city_om);
                 DEBUG(SIMBOL_INFO, "Широта: ", settings.latitude);
                 DEBUG(SIMBOL_INFO, "Долгота: ", settings.longitude);
+            } else if (settings.weather == 4) {
+                DEBUG(SIMBOL_INFO, "Поставщик погоды: 7timer.info");
+                DEBUG(SIMBOL_INFO, "Город: ", settings.city_om);
+                DEBUG(SIMBOL_INFO, "Широта: ", settings.latitude);
+                DEBUG(SIMBOL_INFO, "Долгота: ", settings.longitude);
+            } else if (settings.weather == 5) {
+                DEBUG(SIMBOL_INFO, "Поставщик погоды: weatherapi.com");
+                DEBUG(SIMBOL_INFO, "Город: ", settings.city_om);
+                DEBUG(SIMBOL_INFO, "Широта: ", settings.latitude);
+                DEBUG(SIMBOL_INFO, "Долгота: ", settings.longitude);
             } else
                 DEBUG(SIMBOL_ERR, "Неизвестный поставщик погоды!");
 
             DEBUG(SIMBOL_NONE, "Temp: ", WxConditions[0].Temperature, "°C");                         // status.get_outside_temp()
             DEBUG(SIMBOL_NONE, "Hum: ", WxConditions[0].Humidity, "%");                              //
-            DEBUG(SIMBOL_NONE, "Press: ", String(WxConditions[0].Pressure * 0.75006), "мм рт.ст.");  //
+            if (WxConditions[0].Pressure > 0.0f)
+                DEBUG(SIMBOL_NONE, "Press: ", String(WxConditions[0].Pressure * 0.75006), "мм рт.ст.");  //
+            else
+                DEBUG(SIMBOL_NONE, "Press: н/д (источник погоды не отдаёт давление)");
             DEBUG(SIMBOL_NONE, "Wind: ", WxConditions[0].Windspeed, "м/с");                          //
             DEBUG(SIMBOL_NONE, "Облачность: ", WxConditions[0].Cloudcover, "%");                     //
             // DEBUG(SIMBOL_NONE, "Погода: ", WxConditions[0]);//status.get_outside_weather()
@@ -4781,16 +5464,16 @@ void build(sets::Builder& b) {
     auto wifi_group = [&]() {
         {
             {
-                b.Label("WIFI:", "", "", sets::Colors::Gray);
+                b.Label("WIFI:", "", sets::Colors::Gray);
                 if (wifi.connectionAttempts >= wifi.MAX_ATTEMPTS) {
-                    b.Label("Осталось попыток подключения", "", "0", sets::Colors::Red);
+                    b.Label("Осталось попыток подключения", "0", sets::Colors::Red);
                     b.Label("Для сброса нажмите кнопку \"подключиться\"");
                 }
-                if (b.Input("имя", "", AnyPtr(settings.ssid, 25))) {
+                if (b.Input("имя", AnyPtr(settings.ssid, 25))) {
                     status.save_mem(true);
                     b.reload();
                 }
-                if (b.Pass("пароль", "минимум 8 латинских символа", AnyPtr(settings.password, 20))) {
+                if (b.PassTip("пароль", "минимум 8 латинских символа", AnyPtr(settings.password, 20))) {
                     if (strcmp(settings.pass_ap, "appassword") == 0) {
                         if (settings.ap == wifi.AP_NO_PASS) {
                             if (strlen(settings.pass_ap) >= 8) {
@@ -4805,7 +5488,7 @@ void build(sets::Builder& b) {
                     b.reload();
                 }
 
-                if (wifi.getError() != -2) b.Label("WiFi", "", wifi.getErrorStr(), wifi.getError() == 0 ? sets::Colors::Green : sets::Colors::Red);
+                if (wifi.getError() != -2) b.Label("WiFi", wifi.getErrorStr(), wifi.getError() == 0 ? sets::Colors::Green : sets::Colors::Red);
                 if (!settings.switchWifi && b.Button("подключиться")) {
                     wifi.connectionAttempts = 0;
                     wifi.begin();
@@ -4813,17 +5496,17 @@ void build(sets::Builder& b) {
             }
             b.HTML("", "<span class=\"HR\"></span>");
             {
-                b.Label("WIFI Резервный:", "", "", sets::Colors::Gray);
-                if (b.Switch("сначала искать резервный", "", &settings.switchWifi)) b.reload();
-                if (b.Input("имя", "", AnyPtr(settings.ssid_reserv, 25))) {
+                b.Label("WIFI Резервный:", "", sets::Colors::Gray);
+                if (b.Switch("сначала искать резервный", &settings.switchWifi)) b.reload();
+                if (b.Input("имя", AnyPtr(settings.ssid_reserv, 25))) {
                     status.save_mem(true);
                     b.reload();
                 }
-                if (b.Pass("пароль", "минимум 8 латинских символа", AnyPtr(settings.password_reserv, 20))) {
+                if (b.PassTip("пароль", "минимум 8 латинских символа", AnyPtr(settings.password_reserv, 20))) {
                     status.save_mem(true);
                     b.reload();
                 }
-                if (wifi.getReservError() != -2) b.Label("WiFi", "", wifi.getReservErrorStr(), wifi.getReservError() == 0 ? sets::Colors::Green : sets::Colors::Red);
+                if (wifi.getReservError() != -2) b.Label("WiFi", wifi.getReservErrorStr(), wifi.getReservError() == 0 ? sets::Colors::Green : sets::Colors::Red);
                 if (settings.switchWifi && b.Button("подключиться")) {
                     wifi.connectionAttempts = 0;
                     wifi.begin();
@@ -4831,26 +5514,26 @@ void build(sets::Builder& b) {
             }
             b.HTML("", "<span class=\"HR\"></span>");
             {
-                b.Label("Точка доступа:", "", "", sets::Colors::Gray);
-                if (b.Select("Запуск", "Когда будет запущена точка доступа", "НИКОДА;При отсутсвии сетей, без пароля;При отсутсвии сетей, с паролем;Всегда, без пароля;Всегда, с паролем;", &settings.ap)) {
+                b.Label("Точка доступа:", "", sets::Colors::Gray);
+                if (b.SelectTip("Запуск", "Когда будет запущена точка доступа", "НИКОДА;При отсутсвии сетей, без пароля;При отсутсвии сетей, с паролем;Всегда, без пароля;Всегда, с паролем;", &settings.ap)) {
                     b.reload();
                 }
                 if (settings.ap == wifi.ALWAYS_AP_NO_PASS || settings.ap == wifi.ALWAYS_AP_PASS) {
-                    b.Label(" ", "", "Внимание!!!", sets::Colors::Orange);
-                    b.Paragraph("", "", "wifi всегда будет работать в режиме точки доступа!");
+                    b.Label(" ", "Внимание!!!", sets::Colors::Orange);
+                    b.Paragraph("", "wifi всегда будет работать в режиме точки доступа!");
                 }
 
                 if (settings.ap == wifi.ALWAYS_AP_NO_PASS || settings.ap == wifi.AP_NO_PASS) {
-                    b.Label(" ", "", "Внимание!!!", sets::Colors::Red);
-                    b.Paragraph("", "", "Кто угодно может подключиться к точке доступа и управлять часами!");
+                    b.Label(" ", "Внимание!!!", sets::Colors::Red);
+                    b.Paragraph("", "Кто угодно может подключиться к точке доступа и управлять часами!");
                 }
 
-                if (b.Input("сетевое имя", "WiFi SSID, Имя точки доступа, Имя MQTT", AnyPtr(settings.ssid_ap, 25))) {
+                if (b.InputTip("сетевое имя", "WiFi SSID, Имя точки доступа, Имя MQTT", AnyPtr(settings.ssid_ap, 25))) {
                     status.save_mem(true);
                     b.reload();
                 }
-                if (strlen(settings.pass_ap) < 8) b.Label(" ", "", "Пароль короче 8 символов!!!", sets::Colors::Red);
-                if (b.Pass("пароль", "Пароль минимум 8 латинских символов или цифр", AnyPtr(settings.pass_ap, 20))) {
+                if (strlen(settings.pass_ap) < 8) b.Label(" ", "Пароль короче 8 символов!!!", sets::Colors::Red);
+                if (b.PassTip("пароль", "Пароль минимум 8 латинских символов или цифр", AnyPtr(settings.pass_ap, 20))) {
                     status.save_mem(true);
                     b.reload();
                 }
@@ -4866,13 +5549,15 @@ void build(sets::Builder& b) {
 
     {
         sets::Group g(b, "НАСТРОЙКИ");
-        if (b.Switch("ТОНКИЕ НАСТРОЙКИ", "Покажет дополнительные настройки", &ui.fine_tuning)) b.reload();
-        if (b.Switch("Сон", "Засыпать между обновлениями экрана", &settings.sleep)) b.reload();
+        if (b.SwitchTip("ТОНКИЕ НАСТРОЙКИ", "Покажет дополнительные настройки", &ui.fine_tuning)) b.reload();
+        if (b.SwitchTip("Сон", "Засыпать между обновлениями экрана", &settings.sleep)) b.reload();
 
-        b.Switch("Экран загрузки", "Показывать экран загрузки", &settings.show_logo_screen);
-        if (settings.show_logo_screen) b.Switch("Выводить IP", "Показывать выданный IP на экране загрузки", &settings.show_ip_in_logo_screen);
-        String txt_sleep_label = settings.sleep ? "Время сна, минут" : "Интервал обновления экрана, минут";
-        b.Number(txt_sleep_label, "Время между обновлениями экрана и получением погоды", &settings.sleep_duration);
+        b.SwitchTip("Экран загрузки", "Показывать экран загрузки", &settings.show_logo_screen);
+        if (settings.show_logo_screen) b.SwitchTip("Выводить IP", "Показывать выданный IP на экране загрузки", &settings.show_ip_in_logo_screen);
+        String txt_weather_label = settings.sleep ? "Интервал сна и получения погоды, минут" : "Интервал получения погоды, минут";
+        b.NumberTip(txt_weather_label, "Интервал получения погоды и обновления экрана", &settings.sleep_duration);
+        b.Number("Интервал опроса датчиков, минут", &settings.sensor_duration);
+        b.SwitchTip("Перерисовывать только при изменении", "Перерисовывать экран только если изменились отображаемые данные", &settings.redraw_only_on_change);
     }
     ///////////////////////////////////////////////////////
     // ====================================================
@@ -4880,20 +5565,21 @@ void build(sets::Builder& b) {
     {
         sets::Group g(b, "НОЧНОЙ РЕЖИМ");  //
         String txt_sleep_label = settings.sleep ? "Увеличеный интервал сна" : "Увеличеный интервал обновления экрана и получения погоды";
-        if (b.Switch("Включить", txt_sleep_label, &settings.quiet_mode)) {
+        if (b.SwitchTip("Включить", txt_sleep_label, &settings.quiet_mode)) {
             b.reload();
         }
         if (settings.quiet_mode) {
             {
                 sets::Row g(b);
 
-                if (b.Time("Начало", "", &settings.start_mute)) {
+                if (b.Time("Начало", &settings.start_mute)) {
                 }
-                if (b.Time("Конец", "", &settings.end_mute)) {
+                if (b.Time("Конец", &settings.end_mute)) {
                 }
             }
-            String txt_sleep_label_dur = settings.sleep ? "Интервал сна, минут" : "Интервал обновления, минут";
-            b.Number(txt_sleep_label_dur, "Интевал обновления экрана и получения погоды в ночном режиме", &settings.sleep_duration_quiet_mode);
+            String txt_sleep_label_dur = settings.sleep ? "Интервал сна и получения погоды, минут" : "Интервал получения погоды, минут";
+            b.NumberTip(txt_sleep_label_dur, "Интервал получения погоды и обновления экрана в ночном режиме", &settings.sleep_duration_quiet_mode);
+            b.NumberTip("Интервал опроса датчиков, минут", " в тихом режиме", &settings.sensor_duration_quiet_mode);
         }
     }
     ///////////////////////////////////////////////////////
@@ -4902,7 +5588,7 @@ void build(sets::Builder& b) {
     {
         sets::Group gr(b, "ВРЕМЯ");
         {
-            if (b.Select("Источник времени", "Местное - синхронизированное с сервером погоды. Из интернета - синхронизированное с ntp сервером. Часы - из встроенного модуля (RTC). Местное (Время получения погоды) - статичное, время получения данных", "Местное;Из интернета;Часы;Местное(время получения погоды)", &settings.internet_time)) {
+            if (b.SelectTip("Источник времени", "Местное - синхронизированное с сервером погоды.\nИз интернета - синхронизированное с ntp сервером.\nЧасы - из встроенного модуля (RTC).\nМестное (Время получения погоды) - статичное, время получения данных", "Местное;Из интернета;Часы;Местное(время получения погоды)", &settings.internet_time)) {
                 ntp_init();
 
                 // status.refresh_date = true;
@@ -4910,35 +5596,35 @@ void build(sets::Builder& b) {
                 b.reload();
             }
             if (ui.fine_tuning && settings.internet_time == 1)
-                if (b.Input("Host", "", AnyPtr(settings.ntp_host, 30))) {
+                if (b.Input("Host", AnyPtr(settings.ntp_host, 30))) {
                     status.save_mem(true);
                     b.reload();
                 }
             // установить часовой пояс
             if (settings.internet_time != 0) {
-                if (b.Number("Time zone", "Часовой пояс в часах, например 3 - Москва", &settings.timeZone)) {
+                if (b.NumberTip("Time zone", "Часовой пояс в часах, например 3 - Москва", &settings.timeZone)) {
                     NTP.setGMT(settings.timeZone);
                     b.reload();
                 }
             } else {
                 // b.LabelNum("Часовой пояс", "Установленный часовой пояс в часах", NTP.getGMT()/60);
-                b.LabelNum("Часовой пояс", "Часовой пояс выбранной точки в часах, например 3 - Москва", WxConditions[0].Timezone / 3600);
+                b.LabelNumTip("Часовой пояс", "Часовой пояс выбранной точки в часах, например 3 - Москва", WxConditions[0].Timezone / 3600);
             }
 
             // информер времени
             if (settings.internet_time == 1) {
-                b.Label("Время", "Время синхронизированное с NTP сервером", NTP.timeToString() + " " + NTP.dateToString());
+                b.LabelTip("Время", "Время синхронизированное с NTP сервером", NTP.timeToString() + " " + NTP.dateToString());
             }
             else if (settings.internet_time == 0){
-                b.Label("Время", "Время синхронизированное с сервером погоды", NTP.timeToString() + " " + NTP.dateToString());
+                b.LabelTip("Время", "Время синхронизированное с сервером погоды", NTP.timeToString() + " " + NTP.dateToString());
             }
             else if (settings.internet_time == 3) {
-                b.Label("Время", "Время получения погоды",  ConvertUnixTime(WxConditions[0].Dt)); 
+                b.LabelTip("Время", "Время получения погоды",  ConvertUnixTime(WxConditions[0].Dt)); 
             }
             else  if (settings.internet_time == 2) {
                 Datime dt = rtc.getTime();
                 uint32_t _unix = dt.getUnix();
-                if (b.DateTime("Установить", "", &_unix)) {
+                if (b.DateTime("Установить", &_unix)) {
                     rtc.setUnix(_unix);
                     NTP.sync(_unix);
                     b.reload();
@@ -4949,7 +5635,7 @@ void build(sets::Builder& b) {
 
                 switch (settings.internet_time) {
                     case 0:  // местное
-                        if (b.Button("обновить")) {
+                        if (b.Button("обновить время")) {
                             uint32_t _unix = WxConditions[0].Dt;
                             NTP.setGMT(0);
                             NTP.sync(_unix);
@@ -4964,7 +5650,7 @@ void build(sets::Builder& b) {
                         }
                         break;
                     case 2:  // часы
-                        if (b.Button("обновить")) {
+                        if (b.Button("обновить время")) {
                             Datime dt = rtc.getTime();
                             uint32_t _unix = dt.getUnix();
                             rtc.setUnix(_unix);
@@ -4973,7 +5659,7 @@ void build(sets::Builder& b) {
                         }
                         break;
                     case 3:  // местное
-                        if (b.Button("обновить")) {
+                        if (b.Button("обновить время")) {
                             uint32_t _unix = WxConditions[0].Dt;
                             NTP.setGMT(0);
                             NTP.sync(_unix);
@@ -4999,19 +5685,19 @@ void build(sets::Builder& b) {
         //     b.reload();
         // }
 
-        if (b.Select("Источник", "", "НЕТ;openweathermap.org;open-meteo.com;met.no", &settings.weather)) b.reload();
+        if (b.Select("Источник", "НЕТ;openweathermap.org;open-meteo.com;met.no;7timer.info;weatherapi.com", &settings.weather)) b.reload();
 
         if (settings.weather) {
             if (settings.weather == 1) {
                 // b.Link("Сайт", "", "https://openweathermap.org/");
                 b.HTML("", R"(<a href="https://openweathermap.org/">openweathermap.org</a>)");
                 b.Label("В разработке!!!");
-                if (b.Input("Город", "", AnyPtr(settings.city_owm, 31))) {
+                if (b.Input("Город", AnyPtr(settings.city_owm, 31))) {
                     replaceSpaces(settings.city_owm, SPACE_START_END);
 
                     b.reload();
                 }
-                if (b.Input("ключ API", "", AnyPtr(settings.owm_api_key, 36))) {
+                if (b.Input("ключ API", AnyPtr(settings.owm_api_key, 36))) {
                     replaceSpaces(settings.owm_api_key, SPACE_TO_NONE);
 
                     b.reload();
@@ -5019,10 +5705,10 @@ void build(sets::Builder& b) {
             } else if (settings.weather == 2) {
                 // b.Link("Сайт", "", "https://open-meteo.com/");
                 b.HTML("", R"(<a href="https://open-meteo.com/">open-meteo.com</a>)");
-                b.Label("Данные для погоды", "Погода получается для указанных координат. Можно ввести вручную или искать по названию города. Ввести название или часть названия, нажать - искать. Если город нашелся - нажать получить, и обновить экран.");
+                b.LabelTip("Данные для погоды", "Погода получается для указанных координат. Можно ввести вручную или искать по названию города. Ввести название или часть названия, нажать - искать. Если город нашелся - нажать получить, и обновить экран.");
                 {
                     sets::Row r(b);
-                    if (b.Input("Город", "Имя города отображаемое в строке даты. Также используется для поиска координат. Можно писать кирилицей, иногда нужно между словами писать тире, например \"Санкт-Петербург\". Что нашлось - в логах ", AnyPtr(settings.city_om, 61))) {
+                    if (b.InputTip("Город", "Имя города отображаемое в строке даты. Также используется для поиска координат. Можно писать кирилицей, иногда нужно между словами писать тире, например \"Санкт-Петербург\". Что нашлось - в логах ", AnyPtr(settings.city_om, 61))) {
                         b.reload();
                     }
 
@@ -5042,23 +5728,23 @@ void build(sets::Builder& b) {
                                   settings.last_city_owm[4] + ";";
 
                 static uint8_t last_sity;
-                if (b.Select("Города", "Последние найденные города.", city_str, &last_sity)) {
+                if (b.SelectTip("Города", "Последние найденные города.", city_str, &last_sity)) {
                     strncpy(settings.city_om, settings.last_city_owm[last_sity], 60);
                     settings.city_om[60] = '\0';  // гарантируем завершающий ноль
                     b.reload();
                 }
-                b.Number("Широта", "", &settings.latitude);
-                b.Number("Долгота", "", &settings.longitude);
+                b.Number("Широта", &settings.latitude);
+                b.Number("Долгота", &settings.longitude);
 
                 if (settings.internet_time != 0 && settings.internet_time != 3)
-                    if (b.Select("Полушарие", "Для фазы луны", "Северное;Южное", &settings.hemisphere)) b.reload();
+                    if (b.SelectTip("Полушарие", "Для фазы луны", "Северное;Южное", &settings.hemisphere)) b.reload();
             } else if (settings.weather == 3) {
                 // b.Link("Сайт", "", "https://open-meteo.com/");
-                b.HTML("", R"(<a href="https://met.to/">met.to</a>)");
-                b.Label("Данные для погоды", "Погода получается для указанных координат. Можно ввести вручную или искать по названию города. Ввести название или часть названия, нажать - искать. Если город нашелся - нажать получить, и обновить экран.");
+                b.HTML("", R"(<a href="https://met.no/">met.no</a>)");
+                b.LabelTip("Данные для погоды", "Погода получается для указанных координат. Можно ввести вручную или искать по названию города. Ввести название или часть названия, нажать - искать. Если город нашелся - нажать получить, и обновить экран.");
                 {
                     sets::Row r(b);
-                    if (b.Input("Город", "Имя города отображаемое в строке даты. Также используется для поиска координат. Можно писать кирилицей, иногда нужно между словами писать тире, например \"Санкт-Петербург\". Что нашлось - в логах ", AnyPtr(settings.city_om, 61))) {
+                    if (b.InputTip("Город", "Имя города отображаемое в строке даты. Также используется для поиска координат. Можно писать кирилицей, иногда нужно между словами писать тире, например \"Санкт-Петербург\". Что нашлось - в логах ", AnyPtr(settings.city_om, 61))) {
                         b.reload();
                     }
 
@@ -5078,20 +5764,105 @@ void build(sets::Builder& b) {
                                   settings.last_city_owm[4] + ";";
 
                 static uint8_t last_sity;
-                if (b.Select("Города", "Последние найденные города.", city_str, &last_sity)) {
+                if (b.SelectTip("Города", "Последние найденные города.", city_str, &last_sity)) {
                     strncpy(settings.city_om, settings.last_city_owm[last_sity], 60);
                     settings.city_om[60] = '\0';  // гарантируем завершающий ноль
                     b.reload();
                 }
-                b.Number("Широта", "", &settings.latitude);
-                b.Number("Долгота", "", &settings.longitude);
+                b.Number("Широта", &settings.latitude);
+                b.Number("Долгота", &settings.longitude);
 
                 if (settings.internet_time != 0 && settings.internet_time != 3)
-                    if (b.Select("Полушарие", "Для фазы луны", "Северное;Южное", &settings.hemisphere)) b.reload();
+                    if (b.SelectTip("Полушарие", "Для фазы луны", "Северное;Южное", &settings.hemisphere)) b.reload();
+            } else if (settings.weather == 4) {
+                b.HTML("", R"(<a href="https://www.7timer.info/">7timer.info</a>)");
+                b.LabelTip("Данные для погоды", "Прогноз 7Timer! (CIVIL, модель GFS) по координатам: 8 суток с шагом 3 часа. Сервис не отдаёт давление, УФ-индекс, видимость, ощущаемую температуру и восход/закат. Восход и закат рассчитываются приближённо; давление при источнике OUTSIDE берётся из BME/BMP или MQTT, если они доступны, иначе показывается н/д.");
+                {
+                    sets::Row r(b);
+                    if (b.InputTip("Город", "Имя города отображаемое в строке даты. Также используется для поиска координат. Можно писать кирилицей, иногда нужно между словами писать тире, например \"Санкт-Петербург\". Что нашлось - в логах ", AnyPtr(settings.city_om, 61))) {
+                        b.reload();
+                    }
+
+                    if (b.Button("искать")) {
+                        bool ok = status.getCityCoordinates(settings.city_om);
+                        if (ok)
+                            ui.notif("Отлично! Город нашелся.");
+                        else
+                            ui.alert("Ошибка получения координат");
+                        b.reload();
+                    }
+                }
+                String city_str = String(settings.last_city_owm[0]) + ";" +
+                                  settings.last_city_owm[1] + ";" +
+                                  settings.last_city_owm[2] + ";" +
+                                  settings.last_city_owm[3] + ";" +
+                                  settings.last_city_owm[4] + ";";
+
+                static uint8_t last_sity;
+                if (b.SelectTip("Города", "Последние найденные города.", city_str, &last_sity)) {
+                    strncpy(settings.city_om, settings.last_city_owm[last_sity], 60);
+                    settings.city_om[60] = '\0';  // гарантируем завершающий ноль
+                    b.reload();
+                }
+                b.Number("Широта", &settings.latitude);
+                b.Number("Долгота", &settings.longitude);
+
+                if (settings.internet_time != 0 && settings.internet_time != 3)
+                    if (b.SelectTip("Полушарие", "Для фазы луны", "Северное;Южное", &settings.hemisphere)) b.reload();
+            } else if (settings.weather == 5) {
+                b.HTML("", R"(<a href="https://www.weatherapi.com/">weatherapi.com</a>)");
+                b.LabelTip("Данные для погоды", "WeatherAPI.com: текущая погода, почасовой прогноз на сутки и прогноз по дням (до 7 дней, на бесплатном тарифе — 3 дня) для указанных координат. Нужен API-ключ из личного кабинета weatherapi.com.");
+                if (b.Input("WeatherAPI API Key", AnyPtr(settings.weatherapi_api_key, 36))) {
+                    replaceSpaces(settings.weatherapi_api_key, SPACE_TO_NONE);
+                    b.reload();
+                }
+                {
+                    sets::Row r(b);
+                    if (b.InputTip("Город", "Имя города отображаемое в строке даты. Также используется для поиска координат. Можно писать кирилицей, иногда нужно между словами писать тире, например \"Санкт-Петербург\". Что нашлось - в логах ", AnyPtr(settings.city_om, 61))) {
+                        b.reload();
+                    }
+
+                    if (b.Button("искать")) {
+                        bool ok = status.getCityCoordinates(settings.city_om);
+                        if (ok)
+                            ui.notif("Отлично! Город нашелся.");
+                        else
+                            ui.alert("Ошибка получения координат");
+                        b.reload();
+                    }
+                }
+                String city_str = String(settings.last_city_owm[0]) + ";" +
+                                  settings.last_city_owm[1] + ";" +
+                                  settings.last_city_owm[2] + ";" +
+                                  settings.last_city_owm[3] + ";" +
+                                  settings.last_city_owm[4] + ";";
+
+                static uint8_t last_sity;
+                if (b.SelectTip("Города", "Последние найденные города.", city_str, &last_sity)) {
+                    strncpy(settings.city_om, settings.last_city_owm[last_sity], 60);
+                    settings.city_om[60] = '\0';  // гарантируем завершающий ноль
+                    b.reload();
+                }
+                b.Number("Широта", &settings.latitude);
+                b.Number("Долгота", &settings.longitude);
+
+                if (settings.internet_time != 0 && settings.internet_time != 3)
+                    if (b.SelectTip("Полушарие", "Для фазы луны", "Северное;Южное", &settings.hemisphere)) b.reload();
             }
         }
 
-        if (settings.weather)
+        if (settings.weather == 5) {
+            if (status.om_weather_error != 0) {
+                String _err = status.om_weather_error_str;
+                if (!_err.length()) {
+                    _err = "Ошибка WeatherAPI (";
+                    _err += status.om_weather_error;
+                    _err += ")";
+                }
+                b.Label("error", _err, sets::Colors::Red);
+                b.reload();
+            }
+        } else if (settings.weather)
             if (status.owm_weather_error != 200 && status.owm_weather_error > 0) {
                 String _err = "";
 
@@ -5128,7 +5899,7 @@ void build(sets::Builder& b) {
 
                 if (settings.weather == 3) _err = status.om_weather_error_str;
 
-                b.Label("error", "", _err, sets::Colors::Red);
+                b.Label("error", _err, sets::Colors::Red);
                 b.reload();
             }
 
@@ -5156,9 +5927,10 @@ void build(sets::Builder& b) {
                 ui.notif("OK");
                 b.reload();
                 count();
-                gluon.Display();
+                displayUpdate(true);
                 b.reload();
             }
+            
         }
     }
     ///////////////////////////////////////////////////////
@@ -5166,7 +5938,7 @@ void build(sets::Builder& b) {
     //  MQTT
     {
         sets::Group gr(b, "MQTT");
-        if (b.Switch(("MQTT"), "Получение и отправка данных на MQTT сервер Home Assistant", &settings.mqtt)) {
+        if (b.SwitchTip("MQTT", "Получение и отправка данных на MQTT сервер Home Assistant", &settings.mqtt)) {
             if (settings.mqtt) {
                 if (mqtt_init())
                     ui.notif("MQTT Подключено!");
@@ -5181,7 +5953,7 @@ void build(sets::Builder& b) {
             // status.refresh_roomEnvironment = true;
         }
         if (settings.mqtt) {
-            if (b.Input("Сервер", "", AnyPtr(settings.mqtt_server, sizeof(settings.mqtt_server)))) {
+            if (b.Input("Сервер", AnyPtr(settings.mqtt_server, sizeof(settings.mqtt_server)))) {
                 replaceSpaces(settings.mqtt_server, SPACE_TO_DOT);
                 // status.mqtt_connected = false;
                 if (mqtt_init())
@@ -5194,7 +5966,7 @@ void build(sets::Builder& b) {
                 b.reload();
             }
             if (ui.fine_tuning)
-                if (b.Input("Логин", "", AnyPtr(settings.mqtt_user, sizeof(settings.mqtt_user)))) {
+                if (b.Input("Логин", AnyPtr(settings.mqtt_user, sizeof(settings.mqtt_user)))) {
                     replaceSpaces(settings.mqtt_user, SPACE_TO_UNDERSCORE);
                     if (mqtt_init())
                         ui.notif("MQTT Подключено!");
@@ -5206,7 +5978,7 @@ void build(sets::Builder& b) {
                     b.reload();
                 }
             if (ui.fine_tuning)
-                if (b.Pass("Пароль", "", AnyPtr(settings.mqtt_pass, sizeof(settings.mqtt_pass)))) {
+                if (b.Pass("Пароль", AnyPtr(settings.mqtt_pass, sizeof(settings.mqtt_pass)))) {
                     replaceSpaces(settings.mqtt_pass, SPACE_TO_NONE);
                     if (mqtt_init())
                         ui.notif("MQTT Подключено!");
@@ -5218,7 +5990,7 @@ void build(sets::Builder& b) {
                     b.reload();
                 }
             {
-                if (b.Number("Порт", "", &settings.mqtt_port)) {
+                if (b.Number("Порт", &settings.mqtt_port)) {
                     // status.mqtt_connected = false;
                     if (mqtt_init())
                         ui.notif("MQTT Подключено!");
@@ -5231,7 +6003,7 @@ void build(sets::Builder& b) {
                 }
             }
             if (ui.fine_tuning) {
-                if (b.Input("Имя клиента", "", AnyPtr(settings.mqtt_client_name, sizeof(settings.mqtt_client_name)))) {
+                if (b.Input("Имя клиента", AnyPtr(settings.mqtt_client_name, sizeof(settings.mqtt_client_name)))) {
                     // replaceSpaces(settings.mqtt_client_name, SPACE_TO_UNDERSCORE);
                     //  status.mqtt_connected = false;
                     if (mqtt_init())
@@ -5244,7 +6016,7 @@ void build(sets::Builder& b) {
                 }
             }
             if (ui.fine_tuning) {
-                if (b.Input("Подписка", "Топик на который подписываемся", AnyPtr(settings.mqtt_topic_sub, sizeof(settings.mqtt_topic_sub)))) {
+                if (b.InputTip("Подписка", "Топик на который подписываемся", AnyPtr(settings.mqtt_topic_sub, sizeof(settings.mqtt_topic_sub)))) {
                     // replaceSpaces(settings.mqtt_topic_sub, SPACE_TO_SLASH);
                     // toLower_Case(settings.mqtt_topic_sub);
                     //  status.mqtt_connected = false;
@@ -5258,7 +6030,7 @@ void build(sets::Builder& b) {
                 }
                 static uint8_t _devise = 0;
                 if (ha.getDevicesCount() > 0)
-                    if (b.Select("Доступные устройства", "Выберите устройство, для подписки", ha.getDevicesString(), &_devise)) {
+                    if (b.SelectTip("Доступные устройства", "Выберите устройство, для подписки", ha.getDevicesString(), &_devise)) {
                         DEBUG(SIMBOL_INFO, "Топик этого устройства: ", settings.mqtt_topic_pub);
                         DEBUG(SIMBOL_INFO, "Текущий топик подписки : ", settings.mqtt_topic_sub);
 
@@ -5278,7 +6050,7 @@ void build(sets::Builder& b) {
             }
 
             if (ui.fine_tuning) {
-                if (b.Input("Отправлять", "Топик для отправки сообщения", AnyPtr(settings.mqtt_topic_pub, sizeof(settings.mqtt_topic_pub)))) {
+                if (b.InputTip("Отправлять", "Топик для отправки сообщения", AnyPtr(settings.mqtt_topic_pub, sizeof(settings.mqtt_topic_pub)))) {
                     // replaceSpaces(settings.mqtt_topic_pub, SPACE_TO_SLASH);
                     // toLower_Case(settings.mqtt_topic_pub);
                     //  status.mqtt_connected = false;
@@ -5292,22 +6064,15 @@ void build(sets::Builder& b) {
                 }
             }
 
-            if (b.Switch(("отправлять данные"), "Отправлять данные с датчиков. Температура, влажность, co2 и т.д.", &settings.send_mqtt)) {
+            if (b.SwitchTip("отправлять данные", "Отправлять данные с датчиков. Температура, влажность, co2 и т.д.", &settings.send_mqtt)) {
                 b.reload();
             }
-            if (settings.send_mqtt && b.Switch("Отправлять после обновления", "Отправлять данные после получения погоды и данных с датчиков", &settings.mqtt_send_after_weather)) {
-                b.reload();
-            }
-            if (settings.send_mqtt && !settings.mqtt_send_after_weather)
-                if (b.Number("Интервал отправки, мин.", "", &settings.period_mqtt)) {
-                    b.reload();
-                }
             if (ui.fine_tuning) {
-                if (b.Number("Попыток подключения", "Максимум неудачных. Сбрасывается раз в час или - включить выключить мктт. 0 - не ограничивать", &settings.count_mqtt)) {
+                if (b.NumberTip("Попыток подключения", "Максимум неудачных. Сбрасывается раз в час или - включить выключить мктт. 0 - не ограничивать", &settings.count_mqtt)) {
                     ha.setMaxAttempts(settings.count_mqtt);
                     b.reload();
                 }
-                b.LabelNum("Неудачных попыток подключения", "количество текущих неудачных попыток подключения", ha.getReconnectAttempts());
+                b.LabelNumTip("Неудачных попыток подключения", "количество текущих неудачных попыток подключения", ha.getReconnectAttempts());
             }
 
             // if (b.Input("сообщение", "Сообщение о подключении", AnyPtr(settings.mqtt_topic_msg, sizeof(settings.mqtt_topic_msg)))) {
@@ -5354,19 +6119,19 @@ void build(sets::Builder& b) {
     if (ui.fine_tuning) {
         sets::Group gr(b, "ДАТЧИКИ");
 
-        if (b.Select("Источник температуры в помещении", "", "BME/BMP;SHT;MQTT;SCD40;AHT", &settings.source_temp)) {
+        if (b.Select("Источник температуры в помещении", "BME/BMP;SHT;MQTT;SCD40;AHT", &settings.source_temp)) {
             status.updateSensors();
             b.reload();
         }
-        if (b.Select("Источник влажности в помещении", "", "BME/BMP;SHT;MQTT;SCD40;AHT", &settings.source_hum)) {
+        if (b.Select("Источник влажности в помещении", "BME/BMP;SHT;MQTT;SCD40;AHT", &settings.source_hum)) {
             status.updateSensors();
             b.reload();
         }
-        if (b.Select("Источник давления", "", "BME/BMP;MQTT;OUTSIDE", &settings.source_press)) {
+        if (b.Select("Источник давления", "BME/BMP;MQTT;OUTSIDE", &settings.source_press)) {
             status.updateSensors();
             b.reload();
         }
-        if (b.Select("Источник CO2", "", "MQTT;SCD40", &settings.source_co2)) {
+        if (b.Select("Источник CO2", "MQTT;SCD40", &settings.source_co2)) {
             status.updateSensors();
             b.reload();
         }
@@ -5383,12 +6148,12 @@ void build(sets::Builder& b) {
             b.reload();
         }
         b.HTML("", "<span class=\"HR\"></span>");
-        b.Paragraph("", "", "• адрес в десятичном формате\n");
+        b.Paragraph("", "• адрес в десятичном формате\n");
 
         {
             sets::Row r(b);
-            b.LED("", "", status.available_bmep, sets::Colors::Gray, sets::Colors::Green);
-            if (b.Switch("BME/P280", "", &settings.bmep_snsr)) {
+            b.LED("", status.available_bmep, sets::Colors::Gray, sets::Colors::Green);
+            if (b.Switch("BME/P280", &settings.bmep_snsr)) {
                 status.initBMP();
 
                 status.updateSensors();
@@ -5397,7 +6162,7 @@ void build(sets::Builder& b) {
             }
         }
 
-        if (b.Number("адрес bmp/bme*", "", &settings.ADDR_BME_P)) {
+        if (b.Number("адрес bmp/bme*", &settings.ADDR_BME_P)) {
             status.initBMP();
 
             status.updateSensors();
@@ -5406,8 +6171,8 @@ void build(sets::Builder& b) {
         }
         {
             sets::Row r(b);
-            b.LED("", "", status.available_sht, sets::Colors::Gray, sets::Colors::Green);
-            if (b.Switch(("SHT | GXHT"), "", &settings.sht_snsr)) {
+            b.LED("", status.available_sht, sets::Colors::Gray, sets::Colors::Green);
+            if (b.Switch("SHT | GXHT", &settings.sht_snsr)) {
                 status.initSHT();
 
                 status.updateSensors();
@@ -5416,12 +6181,12 @@ void build(sets::Builder& b) {
             }
         }
 
-        b.Label("адрес sht", "", "зашит в датчик, смотри лог");
+        b.Label("адрес sht", "зашит в датчик, смотри лог");
 
         {
             sets::Row r(b);
-            b.LED("", "", status.available_aht, sets::Colors::Gray, sets::Colors::Green);
-            if (b.Switch(("AHT"), "", &settings.aht_snsr)) {
+            b.LED("", status.available_aht, sets::Colors::Gray, sets::Colors::Green);
+            if (b.Switch("AHT", &settings.aht_snsr)) {
                 status.initAHT();
 
                 status.updateSensors();
@@ -5430,7 +6195,7 @@ void build(sets::Builder& b) {
             }
         }
 
-        if (b.Number("адрес aht", "", &settings.ADDR_AHT)) {
+        if (b.Number("адрес aht", &settings.ADDR_AHT)) {
             status.initAHT();
 
             status.updateSensors();
@@ -5440,8 +6205,8 @@ void build(sets::Builder& b) {
 
         {
             sets::Row r(b);
-            b.LED("", "", status.available_rtc, sets::Colors::Gray, sets::Colors::Green);
-            if (b.Switch(("DS3231 (часы)"), "", &settings.rtc_snsr)) {
+            b.LED("", status.available_rtc, sets::Colors::Gray, sets::Colors::Green);
+            if (b.Switch("DS3231 (часы)", &settings.rtc_snsr)) {
                 status.initRTC();
 
                 status.updateSensors();
@@ -5450,7 +6215,7 @@ void build(sets::Builder& b) {
             }
         }
 
-        if (b.Number("адрес rtc", "", &settings.ADDR_RTC)) {
+        if (b.Number("адрес rtc", &settings.ADDR_RTC)) {
             status.initRTC();
 
             status.updateSensors();
@@ -5460,8 +6225,8 @@ void build(sets::Builder& b) {
 
         {
             sets::Row r(b);
-            b.LED("", "", status.available_scd40, sets::Colors::Gray, sets::Colors::Green);
-            if (b.Switch(("SCD40"), "", &settings.scd40_snsr)) {
+            b.LED("", status.available_scd40, sets::Colors::Gray, sets::Colors::Green);
+            if (b.Switch("SCD40", &settings.scd40_snsr)) {
                 status.initSCD40();
 
                 status.updateSensors();
@@ -5470,7 +6235,7 @@ void build(sets::Builder& b) {
             }
         }
 
-        if (b.Number("адрес SCD40", "", &settings.ADDR_SCD40)) {
+        if (b.Number("адрес SCD40", &settings.ADDR_SCD40)) {
             status.initSCD40();
 
             status.updateSensors();
@@ -5487,13 +6252,13 @@ void build(sets::Builder& b) {
 
         {
             b.HTML("", "<span class=\"HR\"></span>");
-            if (b.Number("Коэффициент температуры", "", &settings.temp_calibration_coeff)) {
+            if (b.Number("Коэффициент температуры", &settings.temp_calibration_coeff)) {
                 b.reload();
             }
-            if (b.Number("Коэффициент влажности", "", &settings.hum_calibration_coeff)) {
+            if (b.Number("Коэффициент влажности", &settings.hum_calibration_coeff)) {
                 b.reload();
             }
-            if (b.Number("Коэффициент co2", "", &settings.co2_calibration_coeff)) {
+            if (b.Number("Коэффициент co2", &settings.co2_calibration_coeff)) {
                 b.reload();
             }
         }
@@ -5517,7 +6282,7 @@ void build(sets::Builder& b) {
     {
         {
             sets::Group r(b, "Веб интерфейс и WiFi");
-            if (b.Select("Цветовая схема", "", "Black;Gray;White;Red;Orange;Yellow;Green;Mint;Aqua;Blue;Violet;Pink;", &settings.color_theme)) {
+            if (b.Select("Цветовая схема", "Black;Gray;White;Red;Orange;Yellow;Green;Mint;Aqua;Blue;Violet;Pink;", &settings.color_theme)) {
                 switch (settings.color_theme) {
                     case 0:
                         sett.config.theme = sets::Colors::Black;
@@ -5565,12 +6330,14 @@ void build(sets::Builder& b) {
 
             b.HTML("", "<span class=\"HR\"></span>");
             wifi_group();
+
+            ui.reload(b);
         }
 
         {
             sets::Group r(b, "Дебаг");
 
-            if (b.Select("Debug", "", "Нет;Serial;Logger;LCD;", &settings.debug)) {
+            if (b.Select("Debug", "Нет;Serial;Logger;LCD;", &settings.debug)) {
                 if (settings.debug != Debug::DBG_LCD)
                     ;
                 else {
@@ -5587,14 +6354,14 @@ void build(sets::Builder& b) {
 
                 b.reload();
             }
-            if (settings.debug == Debug::DBG_SERIAL) b.LabelNum("Скорость порта", "", SERIAL_SPEED);
+            if (settings.debug == Debug::DBG_SERIAL) b.LabelNum("Скорость порта", SERIAL_SPEED);
 
             if (ui.fine_tuning && settings.debug && settings.debug != Debug::DBG_LCD)
-                if (b.Switch("Метки", "", &settings.color_debug)) b.reload();
+                if (b.Switch("Метки", &settings.color_debug)) b.reload();
             if (settings.debug)
-                if (b.Select("Debug Level", "", "All;Info;Warning;Error;", &settings.debug_lvl)) b.reload();
+                if (b.Select("Debug Level", "All;Info;Warning;Error;", &settings.debug_lvl)) b.reload();
 
-            if (settings.debug > 0) b.Switch("Расширенное инфо в дебаг", "Будет выводить в дебаг больше информации", &settings.extra_debug);
+            if (settings.debug > 0) b.SwitchTip("Расширенное инфо в дебаг", "Будет выводить в дебаг больше информации", &settings.extra_debug);
             // if (settings.debug == Debug::DBG_LOGGER) {
             if (settings.debug == Debug::DBG_LOGGER) b.Log(logger);
 
@@ -5647,7 +6414,7 @@ void build(sets::Builder& b) {
             } else {
                 // display.clearScreen();
 
-                gluon.Display();
+                displayUpdate(true);
 
                 ui.notif("OK");
                 b.reload();
@@ -5657,6 +6424,7 @@ void build(sets::Builder& b) {
             b.reload();
         }
     }
+    ui.reload(b);
 
 }  // build
 void update(sets::Updater& u) {
@@ -5806,6 +6574,8 @@ bool if_button() {
 }
 void count() {
     if (_setup_) return;  // сюды не заходим - поломается
+    bool nested = _countActive;
+    if (!nested) _countActive = true;
 
     wifi.tick();
     ArduinoOTA.handle();
@@ -5816,37 +6586,65 @@ void count() {
     if (base.tick() == FD_WRITE) DEBUG(SIMBOL_INFO, "[BASE] Сохранили настройки");
     if (NTP.tick()) updt_time();
 
-    static uint16_t tmr = status.get_quiet_mode() ? settings.sleep_duration_quiet_mode * 60 : settings.sleep_duration * 60;
+    if (nested) return;
+    if (_weatherFetchActive) {
+        _countActive = false;
+        return;
+    }
 
-    EVERY_MS(tmr * 1000) {
-        DEBUG(SIMBOL_WAR, "=== Пора получить погоду ===");
-        DEBUG(SIMBOL_INFO, status.get_quiet_mode() ? "тихий режим, интервал: " : "обычный режим, интервал: ", status.get_quiet_mode() ? String(settings.sleep_duration_quiet_mode * 60) : String(settings.sleep_duration * 60), " секунд");
-        updt_time();
+    bool wifi_reconnected = wifi.consumeReconnectEvent();
+    if (wifi_reconnected) {
+        DEBUG(SIMBOL_WAR, "[WIFI] Соединение восстановлено, принудительно обновляем погоду и дисплей");
+    }
+
+    uint16_t weather_minutes = weatherIntervalMinutes();
+    uint16_t sensor_minutes = sensorIntervalMinutes();
+    bool sensor_due = (uint32_t)(millis() - lastSensorMillis) >= (uint32_t)sensor_minutes * 60000UL;
+    bool weather_due = wifi_reconnected || (uint32_t)(millis() - lastWeatherMillis) >= (uint32_t)weather_minutes * 60000UL;
+    bool sensors_updated = false;
+    bool weather_updated = false;
+
+    if (sensor_due || weather_due) updt_time();
+
+    if (sensor_due) {
+        DEBUG(SIMBOL_WAR, "=== Пора опросить датчики ===");
+        DEBUG(SIMBOL_INFO, status.get_quiet_mode() ? "тихий режим, интервал датчиков: " : "обычный режим, интервал датчиков: ", sensor_minutes * 60, " секунд");
         status.CheckSensors();
-        if (WIFI && status.getWeather())
-            DEBUG(SIMBOL_INFO, "Погода получена");
-        else
-            DEBUG(SIMBOL_ERR, "Ошибка получения погоды");
+        lastSensorMillis = millis();
+        rtc_since_sensor_s = 0;
+        saveSensorCache();
+        printHeap("[SENSORS] после опроса");
+        sensors_updated = true;
+    }
 
-        gluon.Display();
-        if (settings.mqtt && settings.send_mqtt && settings.mqtt_send_after_weather) {
-            sendMqttData();
+    if (weather_due) {
+        DEBUG(SIMBOL_WAR, "=== Пора получить погоду ===");
+        DEBUG(SIMBOL_INFO, status.get_quiet_mode() ? "тихий режим, интервал погоды: " : "обычный режим, интервал погоды: ", weather_minutes * 60, " секунд");
+        if (WIFI) {
+            if (status.getWeather())
+                DEBUG(SIMBOL_INFO, "Погода получена");
+            else
+                DEBUG(SIMBOL_ERR, "Ошибка получения погоды");
+        } else {
+            status.weather_error = settings.weather != 0;
+            DEBUG(SIMBOL_ERR, "[WEATHER] Неудалось подключиться к вайфай");
         }
+        lastWeatherMillis = millis();
+        rtc_since_weather_s = 0;
+        rtc_weather_error = status.weather_error;
+        saveWeatherCache();
+        printHeap("[WEATHER] кэш сохранён");
+        weather_updated = true;
+    }
 
-        // uint16_t tmr = status.get_quiet_mode() ? settings.sleep_duration_quiet_mode * 60 : settings.sleep_duration * 60;
-        // Timer_print.start(tmr*1000);
+    if (sensors_updated || weather_updated) {
+        if (settings.mqtt && settings.send_mqtt) sendMqttData();
+        displayUpdate(wifi_reconnected);
     }
 
     EVERY_S(10) {
         status.check_settings();
-        tmr = status.get_quiet_mode() ? settings.sleep_duration_quiet_mode * 60 : settings.sleep_duration * 60;
     };
-
-    EVERY_S(settings.period_mqtt * 60) {
-        if (settings.mqtt && settings.send_mqtt && !settings.mqtt_send_after_weather) {
-            sendMqttData();
-        }
-    }
 
     // раз в час
     static bool new_hour = false;
@@ -5856,6 +6654,8 @@ void count() {
         new_hour = true;
     } else if (new_hour && second > 4)
         new_hour = false;
+
+    _countActive = false;
 }
 
 void setup() {
@@ -5877,9 +6677,11 @@ void setup() {
     DEBUG(("Прошивка: "), VERSION);
     DEBUG(("Имя: "), settings.name);
     DEBUG(("Сетевое имя: "), settings.ssid_ap);
+    printHeap("[SETUP] старт");
 
     gluon.InitialiseDisplay();
     bool boot_flag = if_button();
+    bool deep_sleep_wake = (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER) && !boot_flag;
 
     DEBUG(F("\n"));
     if (!settings.debug)
@@ -5923,6 +6725,29 @@ void setup() {
     boot_flag = if_button();
     status.I2C_Init();
     status.I2C_sensors_init();
+    printHeap("[SETUP] после I2C");
+
+    bool restored_from_sleep = false;
+    if (deep_sleep_wake && rtc_schedule_valid) {
+        restoreWeatherCache();
+        restoreSensorCache();
+        status.weather_error = rtc_weather_error;
+        rtc_since_weather_s += rtc_sleep_seconds;
+        rtc_since_sensor_s += rtc_sleep_seconds;
+        if (settings.internet_time == 0) {
+            WxConditions[0].Dt += (int32_t)rtc_sleep_seconds;
+        }
+        restored_from_sleep = true;
+        DEBUG(SIMBOL_INFO, "[SLEEP] Пробуждение по таймеру, кэш восстановлен");
+        DEBUG(SIMBOL_INFO, "[SLEEP] Прошло с погоды: " + String(rtc_since_weather_s) + " с; с датчиков: " + String(rtc_since_sensor_s) + " с");
+        printHeap("[SLEEP] после восстановления кэша");
+    } else {
+        rtc_schedule_valid = false;
+        rtc_since_weather_s = 0;
+        rtc_since_sensor_s = 0;
+        rtc_sleep_seconds = 0;
+        rtc_display_hash_valid = false;
+    }
 
     // ======== WIFI ========
     DEBUG(SIMBOL_WAR, F("------------ WIFI -----------"));
@@ -5935,35 +6760,70 @@ void setup() {
         (boot_flag && settings.show_logo_screen && settings.show_ip_in_logo_screen))
         gluon.displayHost();
 
+    // После заставки/экрана подключения основной экран должен быть перерисован
+    rtc_display_hash_valid = false;
+
     // === NTP ===
     DEBUG(SIMBOL_WAR, F("------------ NTP ------------"));
     boot_flag = if_button();
     ntp_init();
     updt_time();
+    printHeap("[SETUP] после NTP");
 
     // === WEATHER ===
 
     DEBUG(SIMBOL_WAR, F("------------ WEATHER ------------"));
     boot_flag = if_button();
     bool RxWeather = false;
-    if (WIFI)
-        RxWeather = status.getWeather();
-    else
-        DEBUG(SIMBOL_ERR, "[WEATHER] Неудалось подключиться к вайфай");
-    if (RxWeather) DEBUG(SIMBOL_WAR, "[WEATHER] Погода получена!");
+    bool weather_updated = false;
+    bool sensors_updated = false;
+    bool sensr_avialable = false;
+
+    uint32_t weather_interval_s = (uint32_t)weatherIntervalMinutes() * 60UL;
+    uint32_t sensor_interval_s = (uint32_t)sensorIntervalMinutes() * 60UL;
+    bool weather_due = !restored_from_sleep || rtc_since_weather_s >= weather_interval_s;
+    bool sensor_due = !restored_from_sleep || rtc_since_sensor_s >= sensor_interval_s;
+
+    if (weather_due) {
+        if (WIFI) {
+            RxWeather = status.getWeather();
+        } else {
+            status.weather_error = settings.weather != 0;
+            DEBUG(SIMBOL_ERR, "[WEATHER] Неудалось подключиться к вайфай");
+        }
+        if (RxWeather) DEBUG(SIMBOL_WAR, "[WEATHER] Погода получена!");
+        weather_updated = true;
+        lastWeatherMillis = millis();
+        rtc_since_weather_s = 0;
+        rtc_weather_error = status.weather_error;
+        saveWeatherCache();
+    } else {
+        lastWeatherMillis = millis() - (unsigned long)rtc_since_weather_s * 1000UL;
+        DEBUG(SIMBOL_INFO, "[WEATHER] Погода не просрочена, пропуск");
+    }
 
     DEBUG(SIMBOL_WAR, F("------------ SENSORS ------------"));
-    bool sensr_avialable = status.CheckSensors();
+    if (sensor_due) {
+        sensr_avialable = status.CheckSensors();
+        sensors_updated = true;
+        lastSensorMillis = millis();
+        rtc_since_sensor_s = 0;
+        saveSensorCache();
+    } else {
+        lastSensorMillis = millis() - (unsigned long)rtc_since_sensor_s * 1000UL;
+        DEBUG(SIMBOL_INFO, "[SENSORS] Датчики не просрочены, пропуск");
+    }
 
-    if (RxWeather || sensr_avialable)
-        gluon.Display();
-    else
+    bool data_updated = weather_updated || sensors_updated;
+    if (data_updated && (restored_from_sleep || RxWeather || sensr_avialable))
+        displayUpdate();
+    else if (!restored_from_sleep && !(RxWeather || sensr_avialable))
         DEBUG(SIMBOL_ERR, "[DISPLAY] Нет данных для отображения!");
 
     if (settings.sleep && !boot_flag) {
         if (WIFI && settings.mqtt) {
             mqtt_init(true);
-            sendMqttData();
+            if (data_updated && settings.send_mqtt) sendMqttData();
         }
         BeginSleep();
     }
@@ -5978,6 +6838,7 @@ void setup() {
     if (WIFI)
         if (settings.mqtt) {
             mqtt_init();
+            if (data_updated && settings.send_mqtt) sendMqttData();
         }
 
     // ======== SETTINGS ========
@@ -5992,8 +6853,7 @@ void setup() {
     // if (settings.tele_start_message && !status.get_quiet_mode())
     //     tele.send("Стартууеем!!!\n" + String(settings.ssid_ap) + "\n" + dt.dateToString() + " " + dt.timeToString());
 
-    uint16_t tmr = status.get_quiet_mode() ? settings.sleep_duration_quiet_mode * 60 : settings.sleep_duration * 60;
-    Timer_print.start(tmr * 1000);
+    Timer_print.start((uint32_t)weatherIntervalMinutes() * 60UL * 1000UL);
 
     DEBUG(SIMBOL_WAR, "======== СТАРТУУЕЕМ!!! ========");
     DEBUG(" \n");
@@ -6022,6 +6882,7 @@ void BeginSleep2() {
     DEBUG("[SLEEP] Входим в " + String(SleepTimer) + " секундный период сна");
     DEBUG("[SLEEP] Бодрствовали: " + String((millis() - StartTime) / 1000.0, 3) + " секунд");
     DEBUG("[SLEEP] Запускаем период глубокого сна...");
+    printHeap("[SLEEP] перед сном");
     DEBUG(SIMBOL_WAR, "[SLEEP] Бай - бай!");
 
     esp_deep_sleep_start();  //
@@ -6030,37 +6891,37 @@ void BeginSleep2() {
 
 void BeginSleep() {
     updt_time();
+    saveWeatherCache();
+    saveSensorCache();
+    rtc_weather_error = status.weather_error;
+
+    uint32_t weather_interval_s = (uint32_t)weatherIntervalMinutes() * 60UL;
+    uint32_t sensor_interval_s = (uint32_t)sensorIntervalMinutes() * 60UL;
+    uint32_t elapsed_weather = (millis() - lastWeatherMillis) / 1000UL;
+    uint32_t elapsed_sensor = (millis() - lastSensorMillis) / 1000UL;
+    uint32_t remaining_weather = elapsed_weather >= weather_interval_s ? 0 : weather_interval_s - elapsed_weather;
+    uint32_t remaining_sensor = elapsed_sensor >= sensor_interval_s ? 0 : sensor_interval_s - elapsed_sensor;
+    uint32_t sleep_seconds = min(remaining_weather, remaining_sensor);
+    if (sleep_seconds < 30) sleep_seconds = 30;
+
+    rtc_since_weather_s = elapsed_weather;
+    rtc_since_sensor_s = elapsed_sensor;
+    rtc_sleep_seconds = sleep_seconds;
+    rtc_schedule_valid = true;
+
+    esp_sleep_enable_timer_wakeup((uint64_t)sleep_seconds * 1000000ULL);
+
     display.powerOff();
     ha.end();
     wifi.disableWiFi();
 
-    uint16_t interval_minutes = status.get_quiet_mode()
-                                    ? settings.sleep_duration_quiet_mode
-                                    : settings.sleep_duration;
-
-    if (interval_minutes == 0) interval_minutes = 10;  // защита от нуля
-
-    long SleepTimer = interval_minutes * 60LL;  // теоретический интервал
-
-    // Сколько секунд прошло с начала текущего интервала
-    long seconds_in_interval = (minute % interval_minutes) * 60 + second;
-
-    // Время до следующего ровного момента
-    long time_to_next = SleepTimer - seconds_in_interval;
-
-    // Минимальный осмысленный сон (например, 30 секунд)
-    const long MIN_SLEEP = 30;
-    if (time_to_next < MIN_SLEEP) {
-        time_to_next += SleepTimer;  // переходим к следующему полному интервалу
-    }
-
-    esp_sleep_enable_timer_wakeup(time_to_next * 1000000LL);
     DEBUG(SIMBOL_WAR, "[SLEEP] Город засыпает, просыпается мафия.");
     if (status.get_quiet_mode()) DEBUG(SIMBOL_WAR, "[SLEEP] Ночной режим активен, период сна увеличен");
-    DEBUG("[SLEEP] Интервал: " + String(interval_minutes) + " мин");
-    DEBUG("[SLEEP] Текущее: " + String(minute) + ":" + String(second));
-    DEBUG("[SLEEP] До следующего ровного момента: " + String(time_to_next) + " сек");
+    DEBUG("[SLEEP] Интервал погоды: " + String(weather_interval_s) + " сек, датчиков: " + String(sensor_interval_s) + " сек");
+    DEBUG("[SLEEP] Прошло с погоды: " + String(elapsed_weather) + " сек, с датчиков: " + String(elapsed_sensor) + " сек");
+    DEBUG("[SLEEP] Спим: " + String(sleep_seconds) + " сек");
     DEBUG("[SLEEP] Бодрствовали: " + String((millis() - StartTime) / 1000.0, 3) + " сек");
+    printHeap("[SLEEP] перед сном");
     DEBUG(SIMBOL_WAR, "[SLEEP] Бай - бай!");
 
     esp_deep_sleep_start();
