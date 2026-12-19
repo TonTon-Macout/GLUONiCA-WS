@@ -1,7 +1,9 @@
 
 #include <Arduino.h>
-
-#define VERSION "GLUONiCA_WS_1.0 (" __DATE__ ")"
+#include <esp_task_wdt.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#define VERSION "GLUONiCA_WS_1.1 (" __DATE__ ")"
 
 #if __has_include("credentials.h")
   #include "credentials.h"
@@ -66,6 +68,33 @@
 enum alignment { LEFT,
                  RIGHT,
                  CENTER };
+
+// Источники погоды. Значения сохраняются в settings.weather.
+enum WeatherSource : uint8_t {
+    WEATHER_SOURCE_NONE = 0,
+    WEATHER_SOURCE_OPENWEATHERMAP = 1,
+    WEATHER_SOURCE_OPEN_METEO = 2,
+    WEATHER_SOURCE_MET_NO = 3,
+    WEATHER_SOURCE_7TIMER = 4,
+    WEATHER_SOURCE_WEATHERAPI = 5,
+    WEATHER_SOURCE_VISUAL_CROSSING = 6,
+    WEATHER_SOURCE_COUNT
+};
+
+// Названия источников для отображения на экране (можно менять здесь).
+const char* const weatherSourceNames[WEATHER_SOURCE_COUNT] = {
+    "",
+    "open-weather",  // OPENWEATHERMAP
+    "open-meteo",      // OPEN-METEO
+    "met.no",          // MET.NO
+    "7-timer",          //7TIMER
+    "weather-api",      //WEATHERAPI
+    "visual-crossing",  //VISUAL CROSSING
+};
+
+const char* getWeatherSourceName(uint8_t source) {
+    return source < WEATHER_SOURCE_COUNT ? weatherSourceNames[source] : "";
+}
 
 
 #define CS_PIN (5)
@@ -162,7 +191,7 @@ struct __attribute__((packed)) SETTINGS {
     char Timezone[30] = "MSK-3";  // Choose your time zone from: https://github.com/nayarsystems/posix_tz_db/blob/master/zones.csv
 
     // WEATHER
-    uint8_t weather = 2;  // погода - 0 нет | 1 - openweathermap | 2 - open-meteo | 3 - met.no | 4 - 7timer.info | 5 - weatherapi.com
+    uint8_t weather = WEATHER_SOURCE_OPEN_METEO;  // погода - 0 нет | 1 - openweathermap | 2 - open-meteo | 3 - met.no | 4 - 7timer.info | 5 - weatherapi.com
 
     float latitude = 56.13655;
     float longitude = 40.39658;
@@ -231,6 +260,13 @@ struct __attribute__((packed)) SETTINGS {
 
     // WEATHERAPI.COM
     char weatherapi_api_key[36] = API_WEATHERAPI;  // ключ API с weatherapi.com
+
+    // Отображать название источника погоды в строке заголовка экрана после города
+    bool show_weather_source = true;
+
+    // VISUAL CROSSING
+    char visualcrossing_api_key[40] = "";
+    bool use_visualcrossing_api_key = false;
 } settings;
 #include <FileData.h>
 #include <LittleFS.h>
@@ -1000,7 +1036,7 @@ void printHeap(const char* preamble) {
 
 bool _setup_ = true;            // в сетап мы или нет
 bool _countActive = false;      // защита count() от повторного входа
-bool _weatherFetchActive = false;  // защита count() на время получения погоды
+volatile bool _weatherFetchActive = false;  // погодные массивы сейчас изменяются фоновой задачей
 bool exit_flag = false;         // срочно тикаем // тут безнадобности
 
 //==================== RTC-кэши и состояние планировщика ====================//
@@ -1079,6 +1115,7 @@ RTC_DATA_ATTR bool rtc_schedule_valid = false;
 RTC_DATA_ATTR uint32_t rtc_display_hash = 0;
 RTC_DATA_ATTR bool rtc_display_hash_valid = false;
 RTC_DATA_ATTR bool rtc_weather_error = false;
+RTC_DATA_ATTR int32_t rtc_last_weather_time = 0;
 
 unsigned long lastWeatherMillis = 0;
 unsigned long lastSensorMillis = 0;
@@ -1156,6 +1193,69 @@ void restoreWeatherCache() {
     for (int i = 0; i < max_dayly_readings; i++) cacheRecordFrom(rtc_weather_cache.daily[i], Daily[i]);
 }
 
+// Failed weather fetch must not overwrite the last valid weather data.
+// Decoders can stream into globals and fail mid-body, so keep a snapshot
+// and restore it when the fetch returns false.
+bool weatherStringsEqual(const Forecast_record_type& a, const Forecast_record_type& b) {
+    return a.Period == b.Period && a.Icon == b.Icon && a.Trend == b.Trend && a.Main0 == b.Main0 &&
+           a.Forecast0 == b.Forecast0 && a.Forecast1 == b.Forecast1 && a.Forecast2 == b.Forecast2 &&
+           a.Description == b.Description && a.Time == b.Time && a.Country == b.Country;
+}
+
+struct WeatherSnapshot {
+    Forecast_record_type conditions[1];
+    Forecast_record_type forecast[max_readings];
+    Forecast_record_type daily[max_dayly_readings];
+
+    WeatherSnapshot() {
+        conditions[0] = WxConditions[0];
+        for (int i = 0; i < max_readings; i++) forecast[i] = WxForecast[i];
+        for (int i = 0; i < max_dayly_readings; i++) daily[i] = Daily[i];
+    }
+
+    bool valid() const {
+        if (!weatherStringsEqual(WxConditions[0], conditions[0])) return false;
+        for (int i = 0; i < max_readings; i++)
+            if (!weatherStringsEqual(WxForecast[i], forecast[i])) return false;
+        for (int i = 0; i < max_dayly_readings; i++)
+            if (!weatherStringsEqual(Daily[i], daily[i])) return false;
+        return true;
+    }
+
+    void restore() {
+        WxConditions[0] = conditions[0];
+        for (int i = 0; i < max_readings; i++) WxForecast[i] = forecast[i];
+        for (int i = 0; i < max_dayly_readings; i++) Daily[i] = daily[i];
+    }
+};
+
+// Пока worker обновляет глобальные массивы, все читатели используют
+// этот единственный снимок прежней погоды. Второй комплект массивов не создаётся.
+WeatherSnapshot* volatile activeWeatherSnapshot = nullptr;
+
+const Forecast_record_type& weatherConditions() {
+    WeatherSnapshot* snapshot = activeWeatherSnapshot;
+    return snapshot ? snapshot->conditions[0] : WxConditions[0];
+}
+
+const Forecast_record_type& weatherForecast(int index) {
+    WeatherSnapshot* snapshot = activeWeatherSnapshot;
+    return snapshot ? snapshot->forecast[index] : WxForecast[index];
+}
+
+const Forecast_record_type& weatherDaily(int index) {
+    WeatherSnapshot* snapshot = activeWeatherSnapshot;
+    return snapshot ? snapshot->daily[index] : Daily[index];
+}
+
+int32_t getLastWeatherUnix() {
+    WeatherSnapshot* snapshot = activeWeatherSnapshot;
+    if (_weatherFetchActive && snapshot) return snapshot->conditions[0].Dt;
+    if (rtc_last_weather_time > 0) return rtc_last_weather_time;
+    if (_weatherFetchActive) return 0;
+    return weatherConditions().Dt;
+}
+
 void updt_time() {
     char day_output[60];
 
@@ -1182,8 +1282,9 @@ void updt_time() {
     // DEBUG(SIMBOL_CUSTOM, "----------------------------");
 
     if(settings.internet_time == 3) {
-       date_str = ConvertWeekDay(WxConditions[0].Dt) + " " + ConvertDate_Full(WxConditions[0].Dt);
-       time_str = ConvertTime_HMS(WxConditions[0].Dt);
+       int32_t last_weather = getLastWeatherUnix();
+       date_str = ConvertWeekDay(last_weather) + " " + ConvertDate_Full(last_weather);
+       time_str = ConvertTime_HMS(last_weather);
     }
     else {
         sprintf(day_output, "%s  %02u %s %04u", weekday_D[weekDay], day, month_M[month], year);
@@ -1871,7 +1972,8 @@ class WiFiConnector {
         if (!wifiEnabled || tickActive) return;
         tickActive = true;
 
-        if (settings.sleep && timeoutCounting && wifiDisableTimeoutMinutes > 0) {
+        // Не уходим в deep sleep, пока фоновая задача использует Wi-Fi и погодные массивы.
+        if (settings.sleep && timeoutCounting && wifiDisableTimeoutMinutes > 0 && !_weatherFetchActive) {
             unsigned long now = millis();
             unsigned long elapsed_ms = now - lastActivityTime;
             unsigned long timeout_ms = wifiDisableTimeoutMinutes * 60UL * 1000UL;
@@ -2317,7 +2419,10 @@ class Status {
         return (bool)avialable;
     }
 
-    void updateSensors() {
+    void updateSensors(bool force = false) {
+        // Во время потоковой записи погодных массивов не читаем их даже из
+        // обработчиков настроек. После завершения worker вызывается с force=true.
+        if (_weatherFetchActive && !force) return;
         switch (settings.source_temp) {
             case 0:  // BME/BMP
                 _temp = bmep_temp;
@@ -2692,10 +2797,26 @@ class Status {
         return available_scd40;
     }
 
-    bool getWeather() {
+    bool getWeather(bool backgroundTask = false) {
         _weatherFetchActive = true;
         printHeap("[WEATHER] старт запроса");
         bool ok = false;
+        WeatherSnapshot* snapshot = nullptr;
+        if (settings.weather >= 2) {
+            snapshot = new WeatherSnapshot();
+            if (!snapshot || !snapshot->valid()) {
+                DEBUG(SIMBOL_ERR, "[WEATHER] Snapshot allocation/copy failed, fetch skipped");
+                delete snapshot;
+                snapshot = nullptr;
+                weather_error = true;
+                if (!backgroundTask) {
+                    updateSensors(true);
+                    _weatherFetchActive = false;
+                }
+                return false;
+            }
+            if (backgroundTask) activeWeatherSnapshot = snapshot;
+        }
 
         switch (settings.weather) {
             case 0:
@@ -2709,45 +2830,26 @@ class Status {
             case 2: {
                 ok = getOpenMeteoWeather();
                 weather_error = !ok;
-                if (settings.internet_time == 0 || settings.internet_time == 3) {
-                    NTP.end();
-                    uint32_t _unix = WxConditions[0].Dt;
-                    NTP.setGMT(0);
-                    NTP.sync(_unix);
-                }
                 break;
             }
             case 3: {
                 ok = getMetNoWeather();
                 weather_error = !ok;
-                if (settings.internet_time == 0 || settings.internet_time == 3) {
-                    NTP.end();
-                    uint32_t _unix = WxConditions[0].Dt;
-                    NTP.setGMT(0);
-                    NTP.sync(_unix);
-                }
                 break;
             }
             case 4: {
                 ok = get7TimerWeather();
                 weather_error = !ok;
-                if (settings.internet_time == 0 || settings.internet_time == 3) {
-                    NTP.end();
-                    uint32_t _unix = WxConditions[0].Dt;
-                    NTP.setGMT(0);
-                    NTP.sync(_unix);
-                }
                 break;
             }
             case 5: {
                 ok = getWeatherApiWeather();
                 weather_error = !ok;
-                if (settings.internet_time == 0 || settings.internet_time == 3) {
-                    NTP.end();
-                    uint32_t _unix = WxConditions[0].Dt;
-                    NTP.setGMT(0);
-                    NTP.sync(_unix);
-                }
+                break;
+            }
+            case 6: {
+                ok = getVisualCrossingWeather();
+                weather_error = !ok;
                 break;
             }
 
@@ -2756,8 +2858,27 @@ class Status {
                 break;
         }
 
-        updateSensors();
-        _weatherFetchActive = false;
+        if (!ok) {
+            if (snapshot) snapshot->restore();
+        } else if (WxConditions[0].Dt > 0) {
+            rtc_last_weather_time = WxConditions[0].Dt;
+        }
+
+        if (!backgroundTask && ok && settings.weather >= 2 &&
+            (settings.internet_time == 0 || settings.internet_time == 3)) {
+            NTP.end();
+            uint32_t _unix = (settings.internet_time == 3)
+                                 ? (uint32_t)getLastWeatherUnix()
+                                 : (uint32_t)weatherConditions().Dt;
+            NTP.setGMT(0);
+            if (_unix > 0) NTP.sync(_unix);
+        }
+
+        if (!backgroundTask) {
+            delete snapshot;
+            updateSensors(true);
+            _weatherFetchActive = false;
+        }
         printHeap("[WEATHER] после запроса");
         return ok;
     }
@@ -2894,11 +3015,12 @@ class Status {
         DEBUG(SIMBOL_WAR, "[WEATHER] Получаем погоду от Open-Meteo ---");
         byte Attempts = 1;
         bool RxWeather = false;
-        WiFiClient client;  // wifi client object
-        while (RxWeather == false && Attempts <= 2) {
+        
+        while (RxWeather == false && Attempts <= 1) {
+            WiFiClient client;  // wifi client object
             DEBUG("[WEATHER] Попытка: " + String(Attempts));
             if (RxWeather == false) RxWeather = ReceiveOpenMeteoWeather(client, settings.extra_debug);
-            count();
+            client.stop();
             Attempts++;
         }
 
@@ -2913,11 +3035,12 @@ class Status {
         DEBUG(SIMBOL_WAR, "[WEATHER] Получаем погоду от MET.NO ---");
         byte Attempts = 1;
         bool RxWeather = false;
-        WiFiClient client;  // wifi client object
-        while (RxWeather == false && Attempts <= 2) {
+        
+        while (RxWeather == false && Attempts <= 1) {
             DEBUG("[WEATHER] Попытка: " + String(Attempts));
+            WiFiClient client;  // wifi client object
             if (RxWeather == false) RxWeather = ReceiveMetNoWeather(client, settings.extra_debug);
-            count();
+            client.stop();
             Attempts++;
         }
 
@@ -2932,11 +3055,12 @@ class Status {
         DEBUG(SIMBOL_WAR, "[WEATHER] Получаем погоду от 7timer.info ---");
         byte Attempts = 1;
         bool RxWeather = false;
-        WiFiClient client;  // wifi client object
-        while (RxWeather == false && Attempts <= 2) {
+        
+        while (RxWeather == false && Attempts <= 1) {
             DEBUG("[WEATHER] Попытка: " + String(Attempts));
+            WiFiClient client;  // wifi client object
             if (RxWeather == false) RxWeather = Receive7TimerWeather(client, settings.extra_debug);
-            count();
+            client.stop();
             Attempts++;
         }
 
@@ -2951,14 +3075,15 @@ class Status {
         DEBUG(SIMBOL_WAR, "[WEATHER] Получаем погоду от weatherapi.com ---");
         byte Attempts = 1;
         bool RxWeather = false;
-        WiFiClient client;  // wifi client object
+        
         int16_t errCode = 0;
         String errStr = "";
-        while (RxWeather == false && Attempts <= 2) {
+        while (RxWeather == false && Attempts <= 1) {
             DEBUG("[WEATHER] Попытка: " + String(Attempts));
+            WiFiClient client;  // wifi client object
             if (RxWeather == false)
                 RxWeather = ReceiveWeatherApiWeather(client, settings.extra_debug, errCode, errStr);
-            count();
+            client.stop();
             Attempts++;
         }
 
@@ -2972,6 +3097,42 @@ class Status {
             DEBUG(SIMBOL_ERR, "[WEATHER] Ошибка получения погоды ----");
             if (om_weather_error_str.length())
                 DEBUG(SIMBOL_ERR, "[WEATHERAPI] ", om_weather_error_str);
+        }
+
+        return RxWeather;
+    }
+    bool getVisualCrossingWeather() {
+        DEBUG(SIMBOL_WAR, "[WEATHER] Получаем погоду от visualcrossing.com ---");
+        byte Attempts = 1;
+        bool RxWeather = false;
+        
+        int16_t errCode = 0;
+        String errStr = "";
+        while (RxWeather == false && Attempts <= 2) {
+            WiFiClient client;  // новое соединение для каждой попытки
+            printHeap("[WEATHER] client.start");
+            DEBUG("[WEATHER] Попытка: " + String(Attempts));
+            if (RxWeather == false)
+                RxWeather = ReceiveVisualCrossingWeather(client, settings.extra_debug, errCode, errStr);
+            client.stop();
+            printHeap("[WEATHER][VisualCrossing] client.stop");
+            if (!RxWeather && Attempts < 2) {
+                DEBUG("[WEATHER] Повторная попытка через 1 секунду");
+                delay(1000);
+            }
+            Attempts++;
+        }
+
+        if (RxWeather) {
+            om_weather_error = 0;
+            om_weather_error_str = "";
+        } else {
+            if (errCode == 0) errCode = -1;
+            om_weather_error = errCode;
+            om_weather_error_str = errStr;
+            DEBUG(SIMBOL_ERR, "[WEATHER] Ошибка получения погоды ----");
+            if (om_weather_error_str.length())
+                DEBUG(SIMBOL_ERR, "[VISUALCROSSING] ", om_weather_error_str);
         }
 
         return RxWeather;
@@ -3244,7 +3405,7 @@ void ntp_init() {
     switch (settings.internet_time) {
         case 0: {  // местное
             NTP.end();
-            uint32_t _unix = WxConditions[0].Dt;
+            uint32_t _unix = (uint32_t)getLastWeatherUnix();
             NTP.setGMT(0);
             NTP.sync(_unix);
             DEBUG(SIMBOL_INFO, "[NTP] Используем местное время (полученное с сервера погоды)");
@@ -3271,9 +3432,9 @@ void ntp_init() {
             break;
         case 3: {  // местное, без хода часов (время обновления погоды)
             NTP.end();
-            uint32_t _unix = WxConditions[0].Dt;
+            uint32_t _unix = getLastWeatherUnix();
             NTP.setGMT(0);
-            NTP.sync(_unix);
+            if (_unix > 0) NTP.sync(_unix);
             DEBUG(SIMBOL_INFO, "[NTP] Используем местное время (полученное с сервера погоды, без хода часов)");
         } break;    
         default:
@@ -3733,46 +3894,52 @@ class Gluonica {
     // #########################################################################################
     void drawHeadingSection() {
         u8g2Fonts.setFont(medium_gluon_font);
-        int16_t x = 4;
+        int16_t x = 0;
         if (status.weather_error) {
-            display.fillCircle(4, 4, 3, GxEPD_RED);
-            x = 12;
+            display.fillCircle(4, 4, 4, GxEPD_RED);
+            x += 12;
         }
-        drawString(x, 0, time_str + "  " + settings.city_om, LEFT);
+        String heading = time_str + "  " + settings.city_om;
+        if (_weatherFetchActive) heading += "  обновление";
+        if (settings.show_weather_source) {
+            const char* source_name = getWeatherSourceName(settings.weather);
+            if (source_name[0]) heading += "  " + String(source_name);
+        }
+        drawString(x, 0, heading, LEFT);
         drawString(SCREEN_WIDTH, 0, date_str, RIGHT);
     }
     // #########################################################################################
     void drawMainWeatherSection(int x, int y) {
         y += 4;
-        displayDisplayWindSection(348, y - 6, WxConditions[0].Winddir, WxConditions[0].Windspeed, 40);
-        displayWXicon(75, y + 4, WxConditions[0].Icon, LargeIcon);
+        displayDisplayWindSection(348, y - 6, weatherConditions().Winddir, weatherConditions().Windspeed, 40);
+        displayWXicon(75, y + 4, weatherConditions().Icon, LargeIcon);
 
         // u8g2Fonts.setFont(u8g2_font_7Segments_26x42_mn);//big_gluon_font_42
         u8g2Fonts.setFont(big_gluon_font_52);
-        int8_t outside_temp = WxConditions[0].Temperature;
+        int8_t outside_temp = weatherConditions().Temperature;
         drawTemperatureOutside(SCREEN_WIDTH / 2 + 8, y + 2, outside_temp);
 
         status.updateSensors();
         u8g2Fonts.setFont(medium_gluon_font);
         uint16_t pressure_mmHg = status.get_press();  // round(WxConditions[0].Pressure * 0.75006);
 
-        drawPressureAndTrend(SCREEN_WIDTH / 2, y + 22, pressure_mmHg, WxConditions[0].Trend);  // тренд один фиг из погоды
+        drawPressureAndTrend(SCREEN_WIDTH / 2, y + 22, pressure_mmHg, weatherConditions().Trend);  // тренд один фиг из погоды
     }
     // #########################################################################################
     void drawForecastSection(int x, int y) {
         // почасовой прогноз
         for (int r = 0; r < max_readings; r++) {
-            hourly_rain_readings[r] = WxForecast[r].Rainfall;
-            hourly_temperature_readings[r] = WxForecast[r].Temperature;
+            hourly_rain_readings[r] = weatherForecast(r).Rainfall;
+            hourly_temperature_readings[r] = weatherForecast(r).Temperature;
             //  hourly_snow_readings[r] = WxForecast[r].Snowfall;
             //  hourly_pressure_readings[r] = WxForecast[r].Pressure;
         }
         // подневной прогноз
         for (int r = 0; r < max_dayly_readings; r++) {
-            daily_rain_readings[r] = Daily[r].Precipitation;
+            daily_rain_readings[r] = weatherDaily(r).Precipitation;
             // daily_snow_readings[r] = Daily[r].Snowfall;
-            daily_max_temperature_readings[r] = round(Daily[r].High);
-            daily_min_temperature_readings[r] = round(Daily[r].Low);
+            daily_max_temperature_readings[r] = round(weatherDaily(r).High);
+            daily_min_temperature_readings[r] = round(weatherDaily(r).Low);
         }
 
         // display.drawLine(0, y + 172, SCREEN_WIDTH, y + 172, GxEPD_BLACK);
@@ -3865,8 +4032,8 @@ class Gluonica {
         // Время в секундах с начала эпохи (локальное, уже с учётом часового пояса)
         time_t now = NTP.getUnix();                // + settings.timeZone * 3600;
                                                    // time_t now = time(NULL);
-        time_t sunrise = WxConditions[0].Sunrise;  // + WxConditions[0].Timezone;
-        time_t sunset = WxConditions[0].Sunset;    // + WxConditions[0].Timezone;
+        time_t sunrise = weatherConditions().Sunrise;  // + WxConditions[0].Timezone;
+        time_t sunset = weatherConditions().Sunset;    // + WxConditions[0].Timezone;
                                                    //
                                                    // // Получаем сегодняшнюю полночь (начало текущих суток)
                                                    // struct tm* tm_now = localtime(&now);
@@ -3881,7 +4048,7 @@ class Gluonica {
         uint8_t night_state;
         DEBUG(SIMBOL_CUSTOM, "------ Время ------");
         DEBUG(SIMBOL_INFO, "NTP: ", ConvertUnixTime(now));
-        DEBUG(SIMBOL_INFO, "weather: ", ConvertUnixTime(WxConditions[0].Dt));
+        DEBUG(SIMBOL_INFO, "weather: ", ConvertUnixTime(weatherConditions().Dt));
         DEBUG(SIMBOL_INFO, "sunrise: ", ConvertUnixTime(sunrise));
         DEBUG(SIMBOL_INFO, "sunset: ", ConvertUnixTime(sunset));
         DEBUG(SIMBOL_CUSTOM, "-------------------");
@@ -3898,8 +4065,8 @@ class Gluonica {
             DEBUG("[Ночь]");
         }
 
-        bool icy_cold = (WxConditions[0].Temperature < 0);
-        bool heat = (WxConditions[0].Temperature > 25);
+        bool icy_cold = (weatherConditions().Temperature < 0);
+        bool heat = (weatherConditions().Temperature > 25);
         bool stuffy = (status.get_co2() > 1000);
         bool is_new_year = false;
 
@@ -4071,19 +4238,19 @@ class Gluonica {
     void displayPrecipitationSection(int x, int y) {
         display.drawRect(x, y - 1, 167, 56, GxEPD_BLACK);  // precipitation outline
         // u8g2Fonts.setFont(u8g2_font_6x13_t_cyrillic);
-        if (WxForecast[1].Rainfall > 0.005) {                                           // Ignore small amounts
-            drawString(x + 5, y + 15, String(WxForecast[1].Rainfall, 2) + "mm", LEFT);  // Only display rainfall total today if > 0
+        if (weatherForecast(1).Rainfall > 0.005) {                                           // Ignore small amounts
+            drawString(x + 5, y + 15, String(weatherForecast(1).Rainfall, 2) + "mm", LEFT);  // Only display rainfall total today if > 0
             addraindrop(x + 65, y + 16, 7);
         }
-        if (WxForecast[1].Snowfall > 0.005)                                                      // Ignore small amounts
-            drawString(x + 5, y + 35, String(WxForecast[1].Snowfall, 2) + "mm" + " * *", LEFT);  // Only display snowfall total today if > 0
+        if (weatherForecast(1).Snowfall > 0.005)                                                      // Ignore small amounts
+            drawString(x + 5, y + 35, String(weatherForecast(1).Snowfall, 2) + "mm" + " * *", LEFT);  // Only display snowfall total today if > 0
     }
     // #########################################################################################
     void drawAstronomySection(int x, int y) {
         u8g2Fonts.setFont(gluon_font);
         //+ WxConditions[0].Timezone
-        drawString(400 - 6, y + 4, ConvertUnixTime(WxConditions[0].Sunrise).substring(0, 5) + " " + TXT_SUNRISE, RIGHT);
-        drawString(400 - 6, y + 11, ConvertUnixTime(WxConditions[0].Sunset).substring(0, 5) + " " + TXT_SUNSET, RIGHT);
+        drawString(400 - 6, y + 4, ConvertUnixTime(weatherConditions().Sunrise).substring(0, 5) + " " + TXT_SUNRISE, RIGHT);
+        drawString(400 - 6, y + 11, ConvertUnixTime(weatherConditions().Sunset).substring(0, 5) + " " + TXT_SUNSET, RIGHT);
         // time_t now = time(NULL);
         //
         // struct tm* now_utc = gmtime(&now);
@@ -4260,8 +4427,8 @@ class Gluonica {
         auto_scale_margin, например, если установлено значение 1000, то автоматическое масштабирование увеличивает масштаб на 1000 шагов.
     */
     void drawRainChart(int x_pos, int y_pos, int gwidth, int gheight, float Y1Min, float Y1Max, String title, float DataArray[], int readings, boolean auto_scale, bool right) {
-        float current_percip = Daily[0].Precipitation;
-        float current_snow = Daily[0].Snowfall;
+        float current_percip = weatherDaily(0).Precipitation;
+        float current_snow = weatherDaily(0).Snowfall;
         String percip_str = getPrecipDescription(current_percip, current_snow);
         u8g2Fonts.setFont(medium_gluon_font);
         drawString(x_pos + 4, y_pos - 10, percip_str, LEFT);
@@ -4953,6 +5120,7 @@ struct DisplaySnapshot {
     char date[64];
     uint8_t night_state;
     uint8_t weather_error;
+    uint8_t weather_source;
     int8_t inside_temp;
     int8_t inside_hum;
     uint16_t inside_press;
@@ -4976,25 +5144,26 @@ uint32_t displaySnapshotHash() {
     memset(&snap, 0, sizeof(snap));
     strlcpy(snap.date, date_str.c_str(), sizeof(snap.date));
     time_t now = NTP.getUnix();
-    if (now >= WxConditions[0].Sunrise && now < WxConditions[0].Sunset)
+    if (now >= weatherConditions().Sunrise && now < weatherConditions().Sunset)
         snap.night_state = 0;
-    else if (now >= WxConditions[0].Sunset)
+    else if (now >= weatherConditions().Sunset)
         snap.night_state = 1;
     else
         snap.night_state = 2;
     snap.weather_error = status.weather_error ? 1 : 0;
+    snap.weather_source = settings.show_weather_source ? settings.weather : static_cast<uint8_t>(WEATHER_SOURCE_NONE);
     snap.inside_temp = status.get_temp();
     snap.inside_hum = status.get_hum();
     snap.inside_press = status.get_press();
     snap.inside_co2 = status.get_co2();
-    cacheRecordTo(WxConditions[0], snap.weather[0]);
+    cacheRecordTo(weatherConditions(), snap.weather[0]);
     snap.weather[0].Dt = 0;
     for (int i = 0; i < max_readings; i++) {
-        cacheRecordTo(WxForecast[i], snap.forecast[i]);
+        cacheRecordTo(weatherForecast(i), snap.forecast[i]);
         snap.forecast[i].Dt = 0;
     }
     for (int i = 0; i < max_dayly_readings; i++) {
-        cacheRecordTo(Daily[i], snap.daily[i]);
+        cacheRecordTo(weatherDaily(i), snap.daily[i]);
         snap.daily[i].Dt = 0;
     }
     return fnv1aHash(reinterpret_cast<const uint8_t*>(&snap), sizeof(snap));
@@ -5013,6 +5182,105 @@ void displayUpdate(bool force = false) {
     rtc_display_hash = hash;
     rtc_display_hash_valid = true;
     printHeap("[DISPLAY] после отрисовки");
+}
+
+//==================== Фоновое получение погоды ====================//
+enum WeatherTaskState : uint8_t { WEATHER_TASK_IDLE, WEATHER_TASK_RUNNING, WEATHER_TASK_DONE };
+volatile uint8_t weatherTaskState = WEATHER_TASK_IDLE;
+volatile bool weatherTaskResult = false;
+TaskHandle_t weatherTaskHandle = nullptr;
+bool weatherTaskManual = false;
+bool weatherUiNotificationPending = false;
+bool weatherUiNotificationSuccess = false;
+
+void weatherFetchTask(void* parameter) {
+    (void)parameter;
+    // Постоянная задача: стек выделяется один раз, а не при каждом запросе.
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        // Парсеры остаются синхронными, но выполняются в отдельной задаче.
+        // Главный loop в это время продолжает обслуживать веб-сервер и Wi-Fi.
+        weatherTaskResult = status.getWeather(true);
+        DEBUG(SIMBOL_INFO, "[WEATHER] Свободный стек фоновой задачи: ", uxTaskGetStackHighWaterMark(nullptr) * sizeof(StackType_t), " байт");
+        weatherTaskState = WEATHER_TASK_DONE;
+    }
+}
+
+bool startWeatherFetchAsync(bool manual = false) {
+    if (_weatherFetchActive || weatherTaskState != WEATHER_TASK_IDLE) return false;
+    if (!WIFI) {
+        status.weather_error = settings.weather != 0;
+        return false;
+    }
+
+    // Создаём worker только при первом запросе. Далее он остаётся спящим,
+    // поэтому стек не выделяется и не освобождается при каждом обновлении.
+    if (!weatherTaskHandle) {
+        // Core 1 остаётся свободным для loop()/веб-сервера; Wi-Fi системные задачи на core 0 имеют более высокий приоритет.
+        BaseType_t created = xTaskCreatePinnedToCore(weatherFetchTask, "weatherFetch", 8192, nullptr, 1, &weatherTaskHandle, 0);
+        if (created != pdPASS) {
+            weatherTaskHandle = nullptr;
+            status.weather_error = true;
+            DEBUG(SIMBOL_ERR, "[WEATHER] Не удалось создать FreeRTOS-задачу");
+            return false;
+        }
+    }
+
+    weatherTaskManual = manual;
+    weatherTaskResult = false;
+    weatherTaskState = WEATHER_TASK_RUNNING;
+    _weatherFetchActive = true;  // читатели переключаются на WeatherSnapshot
+    xTaskNotifyGive(weatherTaskHandle);
+
+    DEBUG(SIMBOL_INFO, "[WEATHER] Фоновая задача запущена");
+    if (!manual) sett.reload();
+    return true;
+}
+
+void finishWeatherFetchAsync() {
+    if (weatherTaskState != WEATHER_TASK_DONE) return;
+
+    bool ok = weatherTaskResult;
+    bool manual = weatherTaskManual;
+
+    // Эти операции затрагивают общие сервисы/устройства, поэтому выполняются
+    // в основном loop после завершения сетевой задачи.
+    status.updateSensors(true);
+    if (ok && settings.weather >= 2 && (settings.internet_time == 0 || settings.internet_time == 3)) {
+        NTP.end();
+        uint32_t weatherUnix = (uint32_t)WxConditions[0].Dt;
+        NTP.setGMT(0);
+        if (weatherUnix > 0) NTP.sync(weatherUnix);
+    }
+
+    lastWeatherMillis = millis();
+    rtc_since_weather_s = 0;
+    rtc_weather_error = status.weather_error;
+    saveWeatherCache();
+    printHeap("[WEATHER] кэш сохранён");
+
+    // Освобождаем старый снимок только после завершения всех операций с результатом.
+    WeatherSnapshot* oldSnapshot = activeWeatherSnapshot;
+    activeWeatherSnapshot = nullptr;
+    delete oldSnapshot;
+
+    // С этого момента новые данные полностью готовы и снова доступны читателям.
+    _weatherFetchActive = false;
+    weatherTaskState = WEATHER_TASK_IDLE;
+
+    // BUILD_UI объявлен ниже по файлу. UI-уведомление откладываем до count(),
+    // где объект ui уже полностью объявлен и доступен.
+    if (manual) {
+        weatherUiNotificationSuccess = ok;
+        weatherUiNotificationPending = true;
+    }
+
+    sett.reload();
+    // Ручное получение сохраняет прежнюю логику: экран обновляется по кнопке «на экран».
+    if (!manual) {
+        if (settings.mqtt && settings.send_mqtt) sendMqttData();
+        displayUpdate();
+    }
 }
 
 void appendDebugToLCD(const __FlashStringHelper* msg, bool new_line) {
@@ -5141,38 +5409,40 @@ String createForecastDay(const String& day, const String& icon, const String& te
 String generateWeatherHTML() {
     String html = FPSTR(weatherHtmlTemplate);
 
-    html.replace("%CITY%", settings.city_om);
+    String cityLabel = settings.city_om;
+    if (_weatherFetchActive) cityLabel += " · обновление";
+    html.replace("%CITY%", cityLabel);
     html.replace("%DATE%", date_str);
 
-    html.replace("%TIME%", NTP.timeToString());
+    html.replace("%TIME%", time_str);
 
-    html.replace("%CURRENT_ICON%", IconToEmoji(WxConditions[0].Icon));
+    html.replace("%CURRENT_ICON%", IconToEmoji(weatherConditions().Icon));
 
     // w_text.reserve(50);
-    int8_t outside_temp = round(WxConditions[0].Temperature);
+    int8_t outside_temp = round(weatherConditions().Temperature);
     String w_text = outside_temp > 0 ? "+" : "";
     w_text += outside_temp;
     w_text += "°";
     // DEBUG(SIMBOL_CUSTOM, "CURRENT_TEMP w_text: ", w_text);
     html.replace("%CURRENT_TEMP%", w_text);
 
-    outside_temp = round(Daily[0].High);
+    outside_temp = round(weatherDaily(0).High);
     w_text = outside_temp > 0 ? "+" : "";
     w_text += outside_temp;
     w_text += "°";
     // DEBUG(SIMBOL_CUSTOM, "DAY_TEMP w_text: ", w_text);
     html.replace("%DAY_TEMP%", w_text);
 
-    outside_temp = round(Daily[0].Low);
+    outside_temp = round(weatherDaily(0).Low);
     w_text = outside_temp > 0 ? "+" : "";
     w_text += outside_temp;
     w_text += "°";
     // DEBUG(SIMBOL_CUSTOM, "NIGHT_TEMP w_text: ", w_text);
     html.replace("%NIGHT_TEMP%", w_text);
 
-    w_text = (int)round(WxConditions[0].Windspeed);
+    w_text = (int)round(weatherConditions().Windspeed);
     w_text += " м/с, ";
-    w_text += gluon.windDegToDirection(WxConditions[0].Winddir);
+    w_text += gluon.windDegToDirection(weatherConditions().Winddir);
     // DEBUG(SIMBOL_CUSTOM, "WIND w_text: ", w_text);
     html.replace("%WIND%", w_text);
 
@@ -5184,12 +5454,12 @@ String generateWeatherHTML() {
     // DEBUG(SIMBOL_CUSTOM, "PRESSURE w_text: ", w_text);
     html.replace("%PRESSURE%", w_text);
 
-    w_text = (int)round(WxConditions[0].UVI);
+    w_text = (int)round(weatherConditions().UVI);
     // DEBUG(SIMBOL_CUSTOM, "UVI w_text: ", w_text);
     html.replace("%UV%", w_text);
 
-    html.replace("%SUNRISE%", ConvertUnixTime(WxConditions[0].Sunrise).substring(0, 5));
-    html.replace("%SUNSET%", ConvertUnixTime(WxConditions[0].Sunset).substring(0, 5));
+    html.replace("%SUNRISE%", ConvertUnixTime(weatherConditions().Sunrise).substring(0, 5));
+    html.replace("%SUNSET%", ConvertUnixTime(weatherConditions().Sunset).substring(0, 5));
 
     String forecast = "";
 
@@ -5201,11 +5471,11 @@ String generateWeatherHTML() {
         }
 
         String dayName = weekday_D_shorty[day_for_print];
-        outside_temp = round(Daily[r].High);
+        outside_temp = round(weatherDaily(r).High);
         String temp = outside_temp > 0 ? "+" : "";
         temp += String(outside_temp) + "°";
 
-        String icon = IconToEmoji(Daily[r].Icon);
+        String icon = IconToEmoji(weatherDaily(r).Icon);
 
         forecast += createForecastDay(dayName, icon, temp);
     }
@@ -5399,17 +5669,22 @@ class BUILD_UI {
                 DEBUG(SIMBOL_INFO, "Город: ", settings.city_om);
                 DEBUG(SIMBOL_INFO, "Широта: ", settings.latitude);
                 DEBUG(SIMBOL_INFO, "Долгота: ", settings.longitude);
+            } else if (settings.weather == 6) {
+                DEBUG(SIMBOL_INFO, "Поставщик погоды: visualcrossing.com");
+                DEBUG(SIMBOL_INFO, "Город: ", settings.city_om);
+                DEBUG(SIMBOL_INFO, "Широта: ", settings.latitude);
+                DEBUG(SIMBOL_INFO, "Долгота: ", settings.longitude);
             } else
                 DEBUG(SIMBOL_ERR, "Неизвестный поставщик погоды!");
 
-            DEBUG(SIMBOL_NONE, "Temp: ", WxConditions[0].Temperature, "°C");                         // status.get_outside_temp()
-            DEBUG(SIMBOL_NONE, "Hum: ", WxConditions[0].Humidity, "%");                              //
-            if (WxConditions[0].Pressure > 0.0f)
-                DEBUG(SIMBOL_NONE, "Press: ", String(WxConditions[0].Pressure * 0.75006), "мм рт.ст.");  //
+            DEBUG(SIMBOL_NONE, "Temp: ", weatherConditions().Temperature, "°C");                         // status.get_outside_temp()
+            DEBUG(SIMBOL_NONE, "Hum: ", weatherConditions().Humidity, "%");                              //
+            if (weatherConditions().Pressure > 0.0f)
+                DEBUG(SIMBOL_NONE, "Press: ", String(weatherConditions().Pressure * 0.75006), "мм рт.ст.");  //
             else
                 DEBUG(SIMBOL_NONE, "Press: н/д (источник погоды не отдаёт давление)");
-            DEBUG(SIMBOL_NONE, "Wind: ", WxConditions[0].Windspeed, "м/с");                          //
-            DEBUG(SIMBOL_NONE, "Облачность: ", WxConditions[0].Cloudcover, "%");                     //
+            DEBUG(SIMBOL_NONE, "Wind: ", weatherConditions().Windspeed, "м/с");                          //
+            DEBUG(SIMBOL_NONE, "Облачность: ", weatherConditions().Cloudcover, "%");                     //
             // DEBUG(SIMBOL_NONE, "Погода: ", WxConditions[0]);//status.get_outside_weather()
         }
 
@@ -5607,8 +5882,11 @@ void build(sets::Builder& b) {
                     b.reload();
                 }
             } else {
-                // b.LabelNum("Часовой пояс", "Установленный часовой пояс в часах", NTP.getGMT()/60);
-                b.LabelNumTip("Часовой пояс", "Часовой пояс выбранной точки в часах, например 3 - Москва", WxConditions[0].Timezone / 3600);
+                // Во время потокового обновления погодные массивы временно недоступны для чтения.
+                if (_weatherFetchActive)
+                    b.Label("Часовой пояс", "Обновление погодных данных…");
+                else
+                    b.LabelNumTip("Часовой пояс", "Часовой пояс выбранной точки в часах, например 3 - Москва", weatherConditions().Timezone / 3600);
             }
 
             // информер времени
@@ -5619,7 +5897,7 @@ void build(sets::Builder& b) {
                 b.LabelTip("Время", "Время синхронизированное с сервером погоды", NTP.timeToString() + " " + NTP.dateToString());
             }
             else if (settings.internet_time == 3) {
-                b.LabelTip("Время", "Время получения погоды",  ConvertUnixTime(WxConditions[0].Dt)); 
+                b.LabelTip("Время", "Время получения погоды",  ConvertUnixTime(getLastWeatherUnix())); 
             }
             else  if (settings.internet_time == 2) {
                 Datime dt = rtc.getTime();
@@ -5636,7 +5914,7 @@ void build(sets::Builder& b) {
                 switch (settings.internet_time) {
                     case 0:  // местное
                         if (b.Button("обновить время")) {
-                            uint32_t _unix = WxConditions[0].Dt;
+                            uint32_t _unix = (uint32_t)getLastWeatherUnix();
                             NTP.setGMT(0);
                             NTP.sync(_unix);
                             b.reload();
@@ -5660,9 +5938,9 @@ void build(sets::Builder& b) {
                         break;
                     case 3:  // местное
                         if (b.Button("обновить время")) {
-                            uint32_t _unix = WxConditions[0].Dt;
+                            uint32_t _unix = getLastWeatherUnix();
                             NTP.setGMT(0);
-                            NTP.sync(_unix);
+                            if (_unix > 0) NTP.sync(_unix);
                             b.reload();
                         }
                         break;
@@ -5679,15 +5957,22 @@ void build(sets::Builder& b) {
     // погода
     {
         sets::Group g(b, "ПОГОДА");
+        if (_weatherFetchActive) {
+            b.Label("Состояние", "Идёт получение погоды. Настройки временно недоступны.");
+        } else {
         // if (b.Switch(F("openweathermap.org"), &settings.weather)) {
         //
         //     // status.refresh_date = true;
         //     b.reload();
         // }
 
-        if (b.Select("Источник", "НЕТ;openweathermap.org;open-meteo.com;met.no;7timer.info;weatherapi.com", &settings.weather)) b.reload();
+        if (b.Select("Источник", "НЕТ;openweathermap.org;open-meteo.com;met.no;7timer.info;weatherapi.com;visual-crossing", &settings.weather)) b.reload();
 
         if (settings.weather) {
+            if (b.SwitchTip("Отображать источник погоды", "Показывать название выбранного источника погоды в строке заголовка экрана после города", &settings.show_weather_source)) {
+                base.updateNow();
+                b.reload();
+            }
             if (settings.weather == 1) {
                 // b.Link("Сайт", "", "https://openweathermap.org/");
                 b.HTML("", R"(<a href="https://openweathermap.org/">openweathermap.org</a>)");
@@ -5848,14 +6133,56 @@ void build(sets::Builder& b) {
 
                 if (settings.internet_time != 0 && settings.internet_time != 3)
                     if (b.SelectTip("Полушарие", "Для фазы луны", "Северное;Южное", &settings.hemisphere)) b.reload();
+            } else if (settings.weather == 6) {
+                b.HTML("", R"(<a href="https://www.visualcrossing.com/">visualcrossing.com</a>)");
+                b.LabelTip("Данные для погоды", "Visual Crossing Timeline Weather API: текущая погода, почасовой прогноз на сутки и прогноз по дням (7 дней, включая текущий) для указанных координат. Можно использовать без API-ключа (бесплатные запросы) или указать ключ и включить его использование.");
+                if (b.Input("Visual Crossing API Key", AnyPtr(settings.visualcrossing_api_key, 40))) {
+                    replaceSpaces(settings.visualcrossing_api_key, SPACE_TO_NONE);
+                    b.reload();
+                }
+                if (b.SwitchTip("Использовать API Key", "Отправлять запросы Visual Crossing с указанным ключом. Если выключено, запросы идут без ключа.", &settings.use_visualcrossing_api_key)) {
+                    b.reload();
+                }
+                {
+                    sets::Row r(b);
+                    if (b.InputTip("Город", "Имя города отображаемое в строке даты. Также используется для поиска координат. Можно писать кирилицей, иногда нужно между словами писать тире, например \"Санкт-Петербург\". Что нашлось - в логах ", AnyPtr(settings.city_om, 61))) {
+                        b.reload();
+                    }
+
+                    if (b.Button("искать")) {
+                        bool ok = status.getCityCoordinates(settings.city_om);
+                        if (ok)
+                            ui.notif("Отлично! Город нашелся.");
+                        else
+                            ui.alert("Ошибка получения координат");
+                        b.reload();
+                    }
+                }
+                String city_str = String(settings.last_city_owm[0]) + ";" +
+                                  settings.last_city_owm[1] + ";" +
+                                  settings.last_city_owm[2] + ";" +
+                                  settings.last_city_owm[3] + ";" +
+                                  settings.last_city_owm[4] + ";";
+
+                static uint8_t last_sity;
+                if (b.SelectTip("Города", "Последние найденные города.", city_str, &last_sity)) {
+                    strncpy(settings.city_om, settings.last_city_owm[last_sity], 60);
+                    settings.city_om[60] = '\0';  // гарантируем завершающий ноль
+                    b.reload();
+                }
+                b.Number("Широта", &settings.latitude);
+                b.Number("Долгота", &settings.longitude);
+
+                if (settings.internet_time != 0 && settings.internet_time != 3)
+                    if (b.SelectTip("Полушарие", "Для фазы луны", "Северное;Южное", &settings.hemisphere)) b.reload();
             }
         }
 
-        if (settings.weather == 5) {
+        if (settings.weather == 5 || settings.weather == 6) {
             if (status.om_weather_error != 0) {
                 String _err = status.om_weather_error_str;
                 if (!_err.length()) {
-                    _err = "Ошибка WeatherAPI (";
+                    _err = (settings.weather == 6) ? "Ошибка Visual Crossing (" : "Ошибка WeatherAPI (";
                     _err += status.om_weather_error;
                     _err += ")";
                 }
@@ -5906,19 +6233,13 @@ void build(sets::Builder& b) {
         if (settings.weather) {
             sets::Buttons g(b);
             if (b.Button("получить погоду")) {
-                b.reload();
-                count();
-                if (status.getWeather()) {
-                    ui.show_display_button = true;
-                    ui.notif("Погода получена!");
-                    DEBUG(SIMBOL_INFO, "Погода получена");
-                }  // погода
-                else {
-                    ui.alert("Ошибка получения погоды!");
-                    DEBUG(SIMBOL_ERR, "Ошибка получения погоды");
+                if (startWeatherFetchAsync(true)) {
                     ui.show_display_button = false;
+                    ui.notif("Получение погоды запущено");
+                    DEBUG(SIMBOL_INFO, "Запущено фоновое получение погоды");
+                } else {
+                    ui.alert("Погода уже обновляется или не удалось запустить задачу!");
                 }
-
                 b.reload();
             }
 
@@ -5932,6 +6253,7 @@ void build(sets::Builder& b) {
             }
             
         }
+        }  // !_weatherFetchActive: настройки источника нельзя менять во время запроса
     }
     ///////////////////////////////////////////////////////
     // ====================================================
@@ -6572,7 +6894,7 @@ bool if_button() {
 
     return false;
 }
-void count() {
+void count() {esp_task_wdt_reset();
     if (_setup_) return;  // сюды не заходим - поломается
     bool nested = _countActive;
     if (!nested) _countActive = true;
@@ -6587,6 +6909,19 @@ void count() {
     if (NTP.tick()) updt_time();
 
     if (nested) return;
+    finishWeatherFetchAsync();
+    if (weatherUiNotificationPending) {
+        weatherUiNotificationPending = false;
+        if (weatherUiNotificationSuccess) {
+            ui.show_display_button = true;
+            ui.notif("Погода получена!");
+            DEBUG(SIMBOL_INFO, "Погода получена");
+        } else {
+            ui.show_display_button = false;
+            ui.alert("Ошибка получения погоды!");
+            DEBUG(SIMBOL_ERR, "Ошибка получения погоды");
+        }
+    }
     if (_weatherFetchActive) {
         _countActive = false;
         return;
@@ -6620,21 +6955,30 @@ void count() {
     if (weather_due) {
         DEBUG(SIMBOL_WAR, "=== Пора получить погоду ===");
         DEBUG(SIMBOL_INFO, status.get_quiet_mode() ? "тихий режим, интервал погоды: " : "обычный режим, интервал погоды: ", weather_minutes * 60, " секунд");
-        if (WIFI) {
-            if (status.getWeather())
-                DEBUG(SIMBOL_INFO, "Погода получена");
-            else
-                DEBUG(SIMBOL_ERR, "Ошибка получения погоды");
+        if (settings.weather == 0) {
+            status.weather_error = false;
+            lastWeatherMillis = millis();
+            rtc_since_weather_s = 0;
+            rtc_weather_error = false;
+            weather_updated = true;
+        } else if (WIFI) {
+            if (startWeatherFetchAsync(false)) {
+                DEBUG(SIMBOL_INFO, "[WEATHER] Запущено фоновое получение погоды");
+            } else {
+                status.weather_error = true;
+                lastWeatherMillis = millis();
+                rtc_weather_error = true;
+                weather_updated = true;
+                DEBUG(SIMBOL_ERR, "[WEATHER] Не удалось запустить фоновое получение");
+            }
         } else {
             status.weather_error = settings.weather != 0;
+            lastWeatherMillis = millis();
+            rtc_since_weather_s = 0;
+            rtc_weather_error = status.weather_error;
             DEBUG(SIMBOL_ERR, "[WEATHER] Неудалось подключиться к вайфай");
+            weather_updated = true;
         }
-        lastWeatherMillis = millis();
-        rtc_since_weather_s = 0;
-        rtc_weather_error = status.weather_error;
-        saveWeatherCache();
-        printHeap("[WEATHER] кэш сохранён");
-        weather_updated = true;
     }
 
     if (sensors_updated || weather_updated) {
@@ -6659,6 +7003,16 @@ void count() {
 }
 
 void setup() {
+
+    esp_task_wdt_config_t twdt = {
+    .timeout_ms = 60000,
+    .idle_core_mask = (1 << 0),   // как в ядре по умолчанию: idle ядра 0
+    .trigger_panic = true         // при срабатывании паника + бэктрейс
+};
+esp_task_wdt_reconfigure(&twdt);
+esp_task_wdt_add(NULL);           // подписываем loopTask
+
+
     StartTime = millis();
     Serial.begin(SERIAL_SPEED);
     bool first = false;
@@ -6731,6 +7085,8 @@ void setup() {
     if (deep_sleep_wake && rtc_schedule_valid) {
         restoreWeatherCache();
         restoreSensorCache();
+        if (rtc_last_weather_time <= 0 && WxConditions[0].Dt > 0)
+            rtc_last_weather_time = WxConditions[0].Dt;
         status.weather_error = rtc_weather_error;
         rtc_since_weather_s += rtc_sleep_seconds;
         rtc_since_sensor_s += rtc_sleep_seconds;

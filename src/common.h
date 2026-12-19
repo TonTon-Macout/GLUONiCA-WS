@@ -2,10 +2,14 @@
 #include <HTTPClient.h>
 #include <ctype.h>
 #include <time.h>
+#include <miniz.h>
 
 #include "GSONCompat.h"
 extern const int max_readings;
 extern const int max_dayly_readings;
+
+// Plausible Unix timestamp (after 1973) to reject empty or broken dates.
+static inline bool isPlausibleWeatherUnix(int dt) { return dt > 100000000; }
 
 // Структуры 
 typedef struct { // For current Day and Day 1, 2, 3, etc
@@ -80,21 +84,16 @@ bool Decode7TimerWeather(const char* payload, size_t length, bool print);
 String SevenTimerWeatherToIcon(const char* weather);
 
 bool ReceiveWeatherApiWeather(WiFiClient& client, bool print, int16_t& errCode, String& errStr);
-bool DecodeWeatherApiWeather(const char* payload, size_t length, bool print, int16_t& errCode, String& errStr);
-String WeatherApiConditionToIcon(int code, const char* text, const char* iconUrl, bool isDay);
+bool ReceiveVisualCrossingWeather(WiFiClient& client, bool print, int16_t& errCode, String& errStr);
 
 String WMO_to_Icon(int code, bool is_day = true);
 int iso_to_unix(const char* iso);
 
 // Общий буфер под ответ погоды. Выделяется лениво только перед запросом
-// Open-Meteo/7Timer/WeatherAPI и освобождается сразу после разбора JSON, чтобы
-// не держать память кучи постоянно (особенно при потоковом MET.NO).
+// Open-Meteo/7Timer и освобождается сразу после разбора JSON, чтобы не держать
+// память кучи постоянно. MET.NO и WeatherAPI разбираются потоково и этот буфер
+// не используют.
 static const size_t WEATHER_PAYLOAD_CAPACITY = 48 * 1024;
-// Успешный ответ WeatherAPI потоково фильтруется WeatherApiFilterStream
-// (полный 7-дневный ответ ~120 КБ не влезает ни в буфер, ни в 16-битные
-// смещения GSON) и занимает в weather_payload ~20-25 КБ. Под разбор ошибки
-// WeatherAPI достаточно небольшого буфера.
-static const size_t WEATHER_ERROR_PAYLOAD_CAPACITY = 2048;
 static char* weather_payload = nullptr;
 static size_t weather_payload_capacity = 0;
 
@@ -193,7 +192,7 @@ bool ReceiveOpenMeteoWeather(WiFiClient& client, bool print) {
   }
 
   http.setConnectTimeout(10000);
-  http.setTimeout(20000);
+  http.setTimeout(15000);
 
   if (!allocateWeatherPayload()) {
     DEBUG(SIMBOL_ERR, "[OPEN-METEO] Payload buffer allocation failed");
@@ -275,11 +274,16 @@ bool DecodeOpenMeteoWeather(const char* payload, size_t length, bool print) {
   if (print) DEBUG(SIMBOL_WAR, "=== CURRENT ==============");
 
   JsonObject current = doc["current"];
+  String time_str = current["time"].as<String>();
+  int curDt = iso_to_unix(time_str.c_str());
+  if (!isPlausibleWeatherUnix(curDt)) {
+    DEBUG(SIMBOL_ERR, "[OPEN-METEO] Invalid or missing current time");
+    if (print) DEBUG(SIMBOL_WAR, "[OPEN-METEO][Decode] FreeHeap: ", ESP.getFreeHeap(), " bytes");
+    return false;
+  }
 
   WxConditions[0].Timezone    = doc["utc_offset_seconds"] | 0;
-  
-  String time_str = current["time"].as<String>();
-  WxConditions[0].Dt = iso_to_unix(time_str.c_str());
+  WxConditions[0].Dt = curDt;
   
   WxConditions[0].lat         = doc["latitude"]  | 0.0f;
   WxConditions[0].lon         = doc["longitude"] | 0.0f;
@@ -680,6 +684,7 @@ class MetNoStreamDecoder {
         else if (!_rootIsObject) fail("root is not object");
         else if (!_sawTimeseries) fail("no timeseries");
         else if (_timeseriesCount == 0) fail("empty timeseries");
+        else if (!isPlausibleWeatherUnix(WxConditions[0].Dt)) fail("missing current time");
       }
 
       if (_failed) {
@@ -1781,7 +1786,7 @@ bool ReceiveMetNoWeather(WiFiClient& client, bool print) {
   http.addHeader("Accept", "application/json");
   // Ответ MET.NO весит около 40 КБ, поэтому даём TLS/HTTP больше времени.
   http.setConnectTimeout(10000);
-  http.setTimeout(20000);
+  http.setTimeout(15000);
 
   if(print) DEBUG(SIMBOL_INFO, "[MET.NO] Url: ", url);
   if(print) DEBUG(SIMBOL_INFO, "[MET.NO] User-Agent: ", userAgent);
@@ -2096,7 +2101,7 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
 
     char url[192];
     snprintf(url, sizeof(url),
-             "https://www.7timer.info/bin/api.pl?lon=%.3f&lat=%.3f"
+             "http://www.7timer.info/bin/api.pl?lon=%.3f&lat=%.3f"
              "&product=civil&output=json&unit=metric&tzshift=0",
              settings.longitude, settings.latitude);
 
@@ -2122,7 +2127,7 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
     http.setUserAgent(userAgent);
     http.addHeader("Accept", "application/json");
     http.setConnectTimeout(10000);
-    http.setTimeout(20000);
+    http.setTimeout(15000);
 
     if (print) DEBUG(SIMBOL_INFO, "[7TIMER] Url: ", String(url));
 
@@ -2225,7 +2230,7 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
     char initIso[32];
     snprintf(initIso, sizeof(initIso), "%04d-%02d-%02dT%02d:00:00", initYear, initMonth, initDay, initHour);
     int initUnix = iso_to_unix(initIso);
-    if (initUnix <= 0) {
+    if (!isPlausibleWeatherUnix(initUnix)) {
         DEBUG(SIMBOL_ERR, "[7TIMER] Invalid init: ", initStr);
         return false;
     }
@@ -2377,429 +2382,12 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
 }
 
 
-// Потоковый фильтр ответа WeatherAPI.com.
-//
-// Полный 7-дневный ответ forecast.json на платном тарифе занимает около
-// 120 КБ. Он не помещается ни в общий буфер weather_payload (48 КБ), ни в
-// 16-битные смещения GSON (GSON_MAX_LEN = 0xffff). Поэтому ответ разбирается
-// по мере чтения из HTTP-потока, а в буфер пишется компактный JSON только с
-// теми частями, которые нужны DecodeWeatherApiWeather:
-//   location, current, forecast.forecastday[0..6] (date + day),
-//   forecastday[0].astro и forecastday[0].hour.
-// Для бесплатного тарифа (3 дня) получается ~19 КБ, для платного (7 дней) ~23 КБ.
-//
-// Память: только небольшой стек кадров на стеке, без String и без копий JSON.
-class WeatherApiFilterStream : public Stream {
-   public:
-    WeatherApiFilterStream(char* buf, size_t cap) : _buf(buf), _cap(cap) {}
-
-    int available() override { return 0; }
-    int read() override { return -1; }
-    int peek() override { return -1; }
-    void flush() override {}
-
-    size_t write(uint8_t b) override { return write(&b, 1); }
-    size_t write(const uint8_t* data, size_t size) override {
-        if (!data || !size) return 0;
-        if (!feed(data, size)) return 0;
-        return size;
-    }
-
-    size_t length() const { return _len; }
-    bool ok() const {
-        return !_overflow && !_error && _finished && !_raw && !_prim && _depth == 0;
-    }
-    const char* errorText() const {
-        if (_overflow) return "ответ WeatherAPI превысил буфер";
-        if (_error) return "некорректный JSON WeatherAPI";
-        if (!_finished) return "ответ WeatherAPI оборван";
-        return "";
-    }
-    void terminate() {
-        if (_buf && _len < _cap) _buf[_len] = 0;
-    }
-
-   private:
-    enum Kind : uint8_t { K_TOP, K_FORECAST, K_DAYS, K_DAY, K_NONE };
-    enum State : uint8_t {
-        S_KEY_OR_END,
-        S_KEY,
-        S_KEY_ESC,
-        S_COLON,
-        S_VALUE,
-        S_AFTER,
-        S_ARR_VALUE_OR_END,
-    };
-    struct Frame {
-        uint8_t kind;
-        uint8_t state;
-        bool emitted;
-        uint8_t dayIndex;  // для K_DAY — номер дня; для K_DAYS — следующий индекс
-        uint8_t keyLen;
-        bool keyOverflow;
-        char key[16];
-    };
-
-    char* _buf;
-    size_t _cap;
-    size_t _len = 0;
-    bool _overflow = false;
-    bool _error = false;
-    bool _started = false;
-    bool _finished = false;
-
-    Frame _stack[6];
-    uint8_t _depth = 0;
-
-    // Примитивное значение (строка/число/literal) внутри фильтруемого объекта.
-    bool _prim = false;
-    bool _primStr = false;
-    bool _primEsc = false;
-    bool _primKeep = false;
-
-    // Режим «сырого» копирования/пропуска вложенного контейнера целиком.
-    bool _raw = false;
-    bool _rawKeep = false;
-    bool _rawInStr = false;
-    bool _rawEsc = false;
-    uint8_t _rawDepth = 0;
-
-    bool _fail() {
-        _error = true;
-        return false;
-    }
-
-    void _emit(char c) {
-        if (!_buf || _cap == 0 || _len + 1 >= _cap) {
-            _overflow = true;
-            return;
-        }
-        _buf[_len++] = c;
-    }
-
-    bool feed(const uint8_t* data, size_t size) {
-        for (size_t i = 0; i < size; i++) {
-            if (!_step((char)data[i])) return false;
-        }
-        return !_overflow;
-    }
-
-    static bool _isWs(char c) {
-        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
-    }
-
-    static bool _keyIs(const Frame& f, const char* s) {
-        if (f.keyOverflow) return false;
-        uint8_t n = f.keyLen;
-        for (uint8_t i = 0; i < n; i++) {
-            if (s[i] != f.key[i]) return false;
-        }
-        return s[n] == 0;
-    }
-
-    bool _keyKept(const Frame& f) const {
-        if (f.keyOverflow) return false;
-        switch (f.kind) {
-            case K_TOP:
-                return _keyIs(f, "location") || _keyIs(f, "current") ||
-                       _keyIs(f, "forecast");
-            case K_FORECAST:
-                return _keyIs(f, "forecastday");
-            case K_DAY:
-                if (_keyIs(f, "date") || _keyIs(f, "day")) return true;
-                if (f.dayIndex == 0 &&
-                    (_keyIs(f, "astro") || _keyIs(f, "hour")))
-                    return true;
-                return false;
-            default:
-                return false;
-        }
-    }
-
-    bool _push(uint8_t kind, char open, uint8_t dayIdx) {
-        if (_depth >= (uint8_t)(sizeof(_stack) / sizeof(_stack[0]))) return _fail();
-        _emit(open);
-        if (_overflow) return false;
-        Frame& f = _stack[_depth++];
-        f.kind = kind;
-        f.state = (kind == K_DAYS) ? S_ARR_VALUE_OR_END : S_KEY_OR_END;
-        f.emitted = false;
-        f.dayIndex = dayIdx;
-        f.keyLen = 0;
-        f.keyOverflow = false;
-        f.key[0] = 0;
-        return true;
-    }
-
-    bool _afterValue() {
-        if (_depth == 0) return _fail();
-        _stack[_depth - 1].state = S_AFTER;
-        return true;
-    }
-
-    bool _emitKey(Frame& f) {
-        if (f.emitted) _emit(',');
-        _emit('"');
-        for (uint8_t i = 0; i < f.keyLen; i++) _emit(f.key[i]);
-        _emit('"');
-        _emit(':');
-        f.emitted = true;
-        return !_overflow;
-    }
-
-    bool _closeContainer() {
-        if (_depth == 0) return _fail();
-        Frame& f = _stack[_depth - 1];
-        _emit(f.kind == K_DAYS ? ']' : '}');
-        if (_overflow) return false;
-        _depth--;
-        if (_depth == 0) {
-            _finished = true;
-            return true;
-        }
-        return _afterValue();
-    }
-
-    bool _startValue(char c, bool keep, uint8_t childKind, uint8_t childDay) {
-        if (c == ',' || c == '}' || c == ']' || c == ':') return _fail();
-        if (c == '"') {
-            if (keep) _emit('"');
-            if (_overflow) return false;
-            _prim = true;
-            _primStr = true;
-            _primEsc = false;
-            _primKeep = keep;
-            return true;
-        }
-        if (c == '{' || c == '[') {
-            if (keep && childKind != K_NONE) {
-                if ((childKind == K_DAYS && c != '[') ||
-                    (childKind != K_DAYS && c != '{'))
-                    return _fail();
-                return _push(childKind, c, childDay);
-            }
-            if (keep) _emit(c);
-            if (_overflow) return false;
-            _raw = true;
-            _rawKeep = keep;
-            _rawInStr = false;
-            _rawEsc = false;
-            _rawDepth = 1;
-            return true;
-        }
-        // Число, true, false, null.
-        if (keep) _emit(c);
-        if (_overflow) return false;
-        _prim = true;
-        _primStr = false;
-        _primEsc = false;
-        _primKeep = keep;
-        return true;
-    }
-
-    bool _stepRaw(char c) {
-        if (_rawInStr) {
-            if (_rawKeep) _emit(c);
-            if (_rawEsc) _rawEsc = false;
-            else if (c == '\\') _rawEsc = true;
-            else if (c == '"') _rawInStr = false;
-            if (_overflow) return false;
-            return true;
-        }
-        if (c == '"') {
-            _rawInStr = true;
-            if (_rawKeep) _emit(c);
-            if (_overflow) return false;
-            return true;
-        }
-        if (c == '{' || c == '[') {
-            if (_rawDepth < 255) _rawDepth++;
-            if (_rawKeep) _emit(c);
-            if (_overflow) return false;
-            return true;
-        }
-        if (c == '}' || c == ']') {
-            if (_rawDepth == 0) return _fail();
-            _rawDepth--;
-            if (_rawKeep) _emit(c);
-            if (_overflow) return false;
-            if (_rawDepth == 0) {
-                _raw = false;
-                return _afterValue();
-            }
-            return true;
-        }
-        if (_rawKeep) _emit(c);
-        return !_overflow;
-    }
-
-    bool _step(char c) {
-        if (_overflow || _error) return false;
-
-        if (_raw) return _stepRaw(c);
-
-        if (_prim) {
-            if (_primStr) {
-                if (_primKeep) _emit(c);
-                if (_overflow) return false;
-                if (_primEsc) {
-                    _primEsc = false;
-                } else if (c == '\\') {
-                    _primEsc = true;
-                } else if (c == '"') {
-                    _prim = false;
-                    return _afterValue();
-                }
-                return true;
-            }
-            if (c == ',' || c == '}' || c == ']' || _isWs(c)) {
-                _prim = false;
-                if (!_afterValue()) return false;
-                return _step(c);
-            }
-            if (_primKeep) _emit(c);
-            return !_overflow;
-        }
-
-        if (!_started) {
-            if (_isWs(c)) return true;
-            if (c != '{') return _fail();
-            _started = true;
-            return _push(K_TOP, '{', 0);
-        }
-        if (_finished) {
-            if (_isWs(c)) return true;
-            return _fail();
-        }
-        if (_depth == 0) return _fail();
-
-        Frame& f = _stack[_depth - 1];
-        switch (f.state) {
-            case S_KEY_OR_END:
-                if (_isWs(c)) return true;
-                if (c == '}') return _closeContainer();
-                if (c != '"') return _fail();
-                f.state = S_KEY;
-                f.keyLen = 0;
-                f.keyOverflow = false;
-                f.key[0] = 0;
-                return true;
-
-            case S_KEY:
-                if (c == '"') {
-                    f.key[f.keyLen] = 0;
-                    f.state = S_COLON;
-                    return true;
-                }
-                if (c == '\\') {
-                    f.keyOverflow = true;
-                    f.state = S_KEY_ESC;
-                    return true;
-                }
-                if (f.keyLen < (uint8_t)(sizeof(f.key) - 1)) {
-                    f.key[f.keyLen++] = c;
-                } else {
-                    f.keyOverflow = true;
-                }
-                return true;
-
-            case S_KEY_ESC:
-                f.keyOverflow = true;
-                f.state = S_KEY;
-                return true;
-
-            case S_COLON:
-                if (_isWs(c)) return true;
-                if (c != ':') return _fail();
-                f.state = S_VALUE;
-                return true;
-
-            case S_VALUE: {
-                if (_isWs(c)) return true;
-                if (c == '}' || c == ',' || c == ']' || c == ':') return _fail();
-                bool keep = _keyKept(f);
-                uint8_t child = K_NONE;
-                if (keep) {
-                    if (f.kind == K_TOP && c == '{' && _keyIs(f, "forecast"))
-                        child = K_FORECAST;
-                    else if (f.kind == K_FORECAST && c == '[' &&
-                             _keyIs(f, "forecastday"))
-                        child = K_DAYS;
-                    if (!_emitKey(f)) return false;
-                }
-                return _startValue(c, keep, child, 0);
-            }
-
-            case S_AFTER:
-                if (_isWs(c)) return true;
-                if (f.kind == K_DAYS) {
-                    if (c == ',') {
-                        f.state = S_ARR_VALUE_OR_END;
-                        return true;
-                    }
-                    if (c == ']') return _closeContainer();
-                    return _fail();
-                } else {
-                    if (c == ',') {
-                        f.state = S_KEY_OR_END;
-                        return true;
-                    }
-                    if (c == '}') return _closeContainer();
-                    return _fail();
-                }
-
-            case S_ARR_VALUE_OR_END: {
-                if (_isWs(c)) return true;
-                if (c == ']') return _closeContainer();
-                uint8_t idx = f.dayIndex;
-                bool keep = idx < 7;
-                if (f.dayIndex < 255) f.dayIndex++;
-                uint8_t child = K_NONE;
-                if (keep) {
-                    if (f.emitted) _emit(',');
-                    f.emitted = true;
-                    if (c == '{') child = K_DAY;
-                    if (_overflow) return false;
-                }
-                return _startValue(c, keep, child, idx);
-            }
-        }
-        return _fail();
-    }
-};
-
-
 //WeatherAPI.com #############################################################################
-// Разбор ответа forecast.json. Структуры WxConditions/WxForecast/Daily
-// остаются прежними, меняется только адаптация единиц и кодов иконок.
-static int WeatherApiInt(JsonVariant v, int def = 0) {
-    if (v.isNull()) return def;
-    return v.entry.toInt();
-}
+// Потоковый JSON-декодер WeatherAPI.com (по образцу MET.NO): разбирает ответ
+// по мере чтения из HTTP-потока, без weather_payload и без GSON DOM. Полный
+// 7-дневный ответ (~120 КБ) не помещается в кучу/буфер и в 16-битные смещения
+// GSON, поэтому нужные поля сразу пишутся в WxConditions/WxForecast/Daily.
 
-static float WeatherApiFloat(JsonVariant v, float def = 0.0f) {
-    if (v.isNull()) return def;
-    return v.entry.toFloat();
-}
-
-static void WeatherApiCopyText(JsonVariant v, char* buf, size_t cap) {
-    if (!cap) return;
-    buf[0] = 0;
-    if (v.isNull()) return;
-    uint16_t n = v.entry.length();
-    if (n >= cap) n = (uint16_t)(cap - 1);
-    for (uint16_t i = 0; i < n; i++) buf[i] = v.entry.charAt(i);
-    buf[n] = 0;
-}
-
-static void WeatherApiSetString(JsonVariant v, String& out) {
-    out = "";
-    if (!v.isNull()) v.entry.addString(out);
-}
-
-// Чистый расчёт Unix-времени из календарных полей (как UTC, без mktime/TZ).
-// Для локальных строк WeatherAPI это даёт "локальный псевдо-Unix", который
-// проект уже использует в Dt и отображает через gmtime().
 static int WeatherApiDateToEpoch(int year, int month, int day, int hour, int minute, int second) {
     if (year < 1970 || year > 2100) return 0;
     if (month < 1 || month > 12) return 0;
@@ -2850,119 +2438,6 @@ static int WeatherApiParseAstro(const char* date, const char* astroTime) {
         else if (c == 'A' && hh == 12) hh = 0;
     }
     return WeatherApiDateToEpoch(y, mo, d, hh, mm, 0);
-}
-
-static bool WeatherApiCondValid(JsonVariant cond) {
-    if (cond.isNull()) return false;
-    return !cond["code"].isNull() || !cond["text"].isNull();
-}
-
-// Разбор ошибки WeatherAPI вида {"error":{"code":1002,"message":"..."}}.
-static bool WeatherApiHandleError(JsonVariant err, int16_t& errCode, String& errStr) {
-    if (err.isNull()) return false;
-    int code = WeatherApiInt(err["code"], 0);
-    char msg[160];
-    WeatherApiCopyText(err["message"], msg, sizeof(msg));
-    if (code > 0) errCode = (int16_t)code;
-    if (msg[0]) errStr = msg;
-    else if (code > 0) {
-        errStr = "WeatherAPI error ";
-        errStr += code;
-    } else {
-        errStr = "WeatherAPI error";
-    }
-    DEBUG(SIMBOL_ERR, "[WEATHERAPI] API error code=", code, "");
-    DEBUG(SIMBOL_ERR, "[WEATHERAPI] API error message: ", msg);
-    return true;
-}
-
-static bool WeatherApiValidateDocument(JsonDocument& doc, int16_t& errCode, String& errStr) {
-    if (WeatherApiHandleError(doc["error"], errCode, errStr)) return false;
-
-    JsonVariant location = doc["location"];
-    if (location.isNull() || !location.entry.isObject()) {
-        errStr = "WeatherAPI: отсутствует location";
-        return false;
-    }
-
-    JsonVariant current = doc["current"];
-    if (current.isNull() || !current.entry.isObject()) {
-        errStr = "WeatherAPI: отсутствует current";
-        return false;
-    }
-    if (current["temp_c"].isNull() || current["feelslike_c"].isNull() ||
-        current["dewpoint_c"].isNull() || current["humidity"].isNull() ||
-        current["pressure_mb"].isNull() || current["cloud"].isNull() ||
-        current["wind_kph"].isNull() || current["wind_degree"].isNull() ||
-        current["vis_km"].isNull() || current["precip_mm"].isNull() ||
-        current["uv"].isNull() || !WeatherApiCondValid(current["condition"])) {
-        errStr = "WeatherAPI: неполные данные current";
-        return false;
-    }
-
-    bool hasTime = false;
-    char tbuf[24];
-    WeatherApiCopyText(current["last_updated"], tbuf, sizeof(tbuf));
-    if (WeatherApiParseDateTime(tbuf) > 0) hasTime = true;
-    WeatherApiCopyText(location["localtime"], tbuf, sizeof(tbuf));
-    if (WeatherApiParseDateTime(tbuf) > 0) hasTime = true;
-    if (WeatherApiInt(current["last_updated_epoch"], 0) > 0) hasTime = true;
-    if (WeatherApiInt(location["localtime_epoch"], 0) > 0) hasTime = true;
-    if (!hasTime) {
-        errStr = "WeatherAPI: отсутствует время наблюдения";
-        return false;
-    }
-
-    JsonVariant daysVar = doc["forecast"]["forecastday"];
-    if (daysVar.isNull() || !daysVar.entry.isArray() || daysVar.size() == 0) {
-        errStr = "WeatherAPI: отсутствует прогноз forecastday";
-        return false;
-    }
-
-    int dCount = min((int)daysVar.size(), max_dayly_readings);
-    for (int i = 0; i < dCount; i++) {
-        JsonVariant dayItem = daysVar[i];
-        if (dayItem.isNull() || !dayItem.entry.isObject()) {
-            errStr = "WeatherAPI: некорректный день прогноза";
-            return false;
-        }
-        char dbuf[16];
-        WeatherApiCopyText(dayItem["date"], dbuf, sizeof(dbuf));
-        if (WeatherApiParseDateNoon(dbuf) <= 0) {
-            errStr = "WeatherAPI: отсутствует дата дня прогноза";
-            return false;
-        }
-        JsonVariant day = dayItem["day"];
-        if (day.isNull() || !day.entry.isObject() ||
-            day["maxtemp_c"].isNull() || day["mintemp_c"].isNull() ||
-            !WeatherApiCondValid(day["condition"])) {
-            errStr = "WeatherAPI: неполные данные дня прогноза";
-            return false;
-        }
-    }
-
-    JsonVariant hours = daysVar[0]["hour"];
-    if (hours.isNull() || !hours.entry.isArray() || hours.size() == 0) {
-        errStr = "WeatherAPI: отсутствует почасовой прогноз";
-        return false;
-    }
-    int hCount = min((int)hours.size(), max_readings);
-    for (int r = 0; r < hCount; r++) {
-        JsonVariant h = hours[r];
-        if (h.isNull() || !h.entry.isObject() || h["temp_c"].isNull() ||
-            !WeatherApiCondValid(h["condition"])) {
-            errStr = "WeatherAPI: неполные данные почасового прогноза";
-            return false;
-        }
-        char hbuf[24];
-        WeatherApiCopyText(h["time"], hbuf, sizeof(hbuf));
-        if (WeatherApiParseDateTime(hbuf) <= 0 &&
-            WeatherApiInt(h["time_epoch"], 0) <= 0) {
-            errStr = "WeatherAPI: отсутствует время почасового прогноза";
-            return false;
-        }
-    }
-    return true;
 }
 
 static int WeatherApiCodeToBase(int code) {
@@ -3085,243 +2560,1450 @@ static int WeatherApiTextToBase(const char* text) {
     return 0;
 }
 
-String WeatherApiConditionToIcon(int code, const char* text, const char* iconUrl, bool isDay) {
+// iconDayMode: 0 — взять из isDay, 1 — /day/ в URL, 2 — /night/ в URL.
+static void WeatherApiConditionToIcon(int code, const char* text, uint8_t iconDayMode,
+                                      bool isDay, char out[4]) {
     int base = WeatherApiCodeToBase(code);
     if (!base) base = WeatherApiTextToBase(text);
     if (!base) base = 4;
 
     bool day = isDay;
-    if (iconUrl) {
-        if (strstr(iconUrl, "/night/")) day = false;
-        else if (strstr(iconUrl, "/day/")) day = true;
-    }
+    if (iconDayMode == 1) day = true;
+    else if (iconDayMode == 2) day = false;
 
-    char out[4];
-    if (base == 50) snprintf(out, sizeof(out), "50%c", day ? 'd' : 'n');
-    else snprintf(out, sizeof(out), "%02d%c", base, day ? 'd' : 'n');
-    return String(out);
+    if (base == 50) snprintf(out, 4, "50%c", day ? 'd' : 'n');
+    else snprintf(out, 4, "%02d%c", base, day ? 'd' : 'n');
 }
 
-static void WeatherApiFillCondition(JsonVariant cond, bool fallbackIsDay, Forecast_record_type& rec) {
-    int code = WeatherApiInt(cond["code"], -1);
-    char text[96];
-    WeatherApiCopyText(cond["text"], text, sizeof(text));
-    char iconUrl[128];
-    WeatherApiCopyText(cond["icon"], iconUrl, sizeof(iconUrl));
+class WeatherApiStreamDecoder {
+   public:
+    WeatherApiStreamDecoder(bool print, int16_t& errCode, String& errStr)
+        : _print(print), _errCode(errCode), _errStr(errStr) {
+      memset(_frames, 0, sizeof(_frames));
+      _locLat = settings.latitude;
+      _locLon = settings.longitude;
+      _day0Date[0] = '\0';
+      _sunrise[0] = '\0';
+      _sunset[0] = '\0';
+      _apiMsg[0] = '\0';
+      _tokBuf[0] = '\0';
+    }
 
-    rec.Icon = WeatherApiConditionToIcon(code, text, iconUrl, fallbackIsDay);
-    rec.IsDay = (rec.Icon.length() >= 3 && rec.Icon.charAt(2) == 'd');
-    WeatherApiSetString(cond["text"], rec.Description);
-}
+    bool feed(const uint8_t* data, size_t len) {
+      if (_failed) return false;
+      if (!len) return true;
+      if (!data) return fail("WeatherAPI: null input");
+      for (size_t i = 0; i < len; i++) {
+        _bytes++;
+        if (!feedByte((char)data[i])) return false;
+      }
+      return true;
+    }
 
-bool DecodeWeatherApiWeather(const char* payload, size_t length, bool print, int16_t& errCode, String& errStr) {
-    if (!payload || length == 0) {
-        errCode = -1;
-        errStr = "WeatherAPI: пустой ответ";
+    bool finish() {
+      if (_finished) return _result;
+      _finished = true;
+
+      if (!_failed) {
+        if (_mode == MODE_STRING) fail("WeatherAPI: обрыв строки JSON");
+        else if (_mode == MODE_LITERAL) fail("WeatherAPI: обрыв литерала JSON");
+        else if (_mode == MODE_NUMBER || _numState != NUM_NONE) fail("WeatherAPI: обрыв числа JSON");
+        else if (!_rootCompleted || _depth != 0) fail("WeatherAPI: некорректный JSON");
+        else if (!_rootIsObject) fail("WeatherAPI: ответ не JSON-объект");
+      }
+
+      if (!_failed && _apiError) {
+        applyApiError();
+        _result = false;
         return false;
-    }
-    if (print) DEBUG(SIMBOL_WAR, "===== Decoding Data from WeatherAPI =====");
+      }
 
-    JsonDocument doc;
-    // У WeatherAPI много коротких ключей/значений: узлов примерно вдвое
-    // больше, чем length / 24, поэтому резервируем с запасом, чтобы GSON
-    // не переаллоцировал таблицу записей сотни раз на каждом разборе.
-    size_t reserveEntries = length / 16 + 128;
-    if (reserveEntries > 65535) reserveEntries = 65535;
-    doc.reserve(reserveEntries);
-    DeserializationError error = deserializeJson(doc, payload, length);
-    if (error) {
-        errCode = -2;
-        errStr = "WeatherAPI: ошибка JSON: ";
-        errStr += error.c_str();
-        DEBUG(SIMBOL_ERR, "[WEATHERAPI] deserializeJson() failed: ", error.c_str());
-        DEBUG(SIMBOL_ERR, "[WEATHERAPI] Payload length: ", length, " bytes");
+      if (!_failed) {
+        if (!_sawLocation) fail("WeatherAPI: отсутствует location");
+        else if (!_sawCurrent || !_currentDone) fail("WeatherAPI: отсутствует current");
+        else if (!_sawForecast || _daysTotal == 0 || _d_count == 0)
+          fail("WeatherAPI: отсутствует прогноз forecastday");
+        else if (!_sawHourArray || _hoursTotal == 0 || _h_count == 0)
+          fail("WeatherAPI: отсутствует почасовой прогноз");
+        else if (!(_updTimePseudo > 0 || _locTimePseudo > 0 ||
+                   _updTimeEpoch > 0 || _locTimeEpoch > 0))
+          fail("WeatherAPI: отсутствует время наблюдения");
+      }
+
+      if (_failed) {
+        _result = false;
+        if (_print) DEBUG(SIMBOL_ERR, "[WEATHERAPI] JSON decode failed: ",
+                          _errorMsg ? _errorMsg : "unknown");
         return false;
-    }
+      }
 
-    if (!WeatherApiValidateDocument(doc, errCode, errStr)) {
-        DEBUG(SIMBOL_ERR, "[WEATHERAPI] Некорректный ответ: ", errStr.c_str());
+      int tzOffset = computeTzOffset();
+
+      int curDt = _updTimePseudo;
+      if (curDt <= 0) curDt = _locTimePseudo;
+      if (curDt <= 0 && _updTimeEpoch > 0) curDt = _updTimeEpoch + tzOffset;
+      if (curDt <= 0 && _locTimeEpoch > 0) curDt = _locTimeEpoch + tzOffset;
+      if (curDt <= 0) curDt = _locTimeEpoch > 0 ? _locTimeEpoch : _updTimeEpoch;
+      if (!isPlausibleWeatherUnix(curDt)) {
+        _result = false;
+        fail("WeatherAPI: invalid current time");
         return false;
-    }
+      }
 
-    JsonVariant location = doc["location"];
-    JsonVariant current = doc["current"];
-    JsonVariant daysVar = doc["forecast"]["forecastday"];
-    JsonVariant day0 = daysVar[0];
-    JsonVariant hours = day0["hour"];
+      Forecast_record_type& cur = WxConditions[0];
+      cur.Timezone = tzOffset;
+      cur.lat = _locLat;
+      cur.lon = _locLon;
+      cur.Dt = curDt;
+      cur.Sunrise = WeatherApiParseAstro(_day0Date, _sunrise);
+      cur.Sunset = WeatherApiParseAstro(_day0Date, _sunset);
 
-    float lat = WeatherApiFloat(location["lat"], settings.latitude);
-    float lon = WeatherApiFloat(location["lon"], settings.longitude);
-
-    // Часовой пояс: разность локального wall-clock (как UTC) и UTC epoch.
-    // localtime_epoch — реальный UTC-момент, поэтому вычитать нужно именно его.
-    char locTimeBuf[24];
-    WeatherApiCopyText(location["localtime"], locTimeBuf, sizeof(locTimeBuf));
-    int locPseudo = WeatherApiParseDateTime(locTimeBuf);
-    int locEpoch = WeatherApiInt(location["localtime_epoch"], 0);
-
-    char updTimeBuf[24];
-    WeatherApiCopyText(current["last_updated"], updTimeBuf, sizeof(updTimeBuf));
-    int updPseudo = WeatherApiParseDateTime(updTimeBuf);
-    int updEpoch = WeatherApiInt(current["last_updated_epoch"], 0);
-
-    int tzOffset = settings.timeZone * 3600;
-    // Строки localtime/last_updated содержат только минуты (без секунд),
-    // поэтому разность с epoch может отличаться на несколько секунд.
-    // Реальные смещения часовых поясов кратны 15 минутам — округляем к ним.
-    int tzDiff = 0;
-    bool hasTzDiff = false;
-    if (locPseudo > 0 && locEpoch > 0) {
-        tzDiff = locPseudo - locEpoch;
-        hasTzDiff = true;
-    } else if (updPseudo > 0 && updEpoch > 0) {
-        tzDiff = updPseudo - updEpoch;
-        hasTzDiff = true;
-    }
-    if (hasTzDiff && tzDiff >= -14 * 3600 && tzDiff <= 14 * 3600) {
-        int q = (tzDiff + (tzDiff >= 0 ? 450 : -450)) / 900;
-        tzOffset = q * 900;
-    }
-
-    int curDt = updPseudo;
-    if (curDt <= 0) curDt = locPseudo;
-    if (curDt <= 0 && updEpoch > 0) curDt = updEpoch + tzOffset;
-    if (curDt <= 0 && locEpoch > 0) curDt = locEpoch + tzOffset;
-    if (curDt <= 0) curDt = locEpoch > 0 ? locEpoch : updEpoch;
-
-    // ==================== CURRENT ====================
-    Forecast_record_type& cur = WxConditions[0];
-    SevenTimerClearRecord(cur);
-    cur.Dt = curDt;
-    cur.Timezone = tzOffset;
-    cur.lat = lat;
-    cur.lon = lon;
-    cur.Temperature = WeatherApiFloat(current["temp_c"]);
-    cur.FeelsLike = WeatherApiFloat(current["feelslike_c"]);
-    cur.DewPoint = WeatherApiFloat(current["dewpoint_c"]);
-    cur.Humidity = WeatherApiFloat(current["humidity"]);
-    cur.Pressure = WeatherApiFloat(current["pressure_mb"]);
-    cur.Cloudcover = (int)(WeatherApiFloat(current["cloud"]) + 0.5f);
-    float visKm = WeatherApiFloat(current["vis_km"]);
-    cur.Visibility = (int)(visKm * 1000.0f + 0.5f);
-    cur.Windspeed = WeatherApiFloat(current["wind_kph"]) / 3.6f;
-    cur.Winddir = WeatherApiFloat(current["wind_degree"]);
-    cur.Rainfall = WeatherApiFloat(current["precip_mm"]);
-    cur.Precipitation = cur.Rainfall;
-    cur.Snowfall = 0.0f;
-    cur.UVI = WeatherApiFloat(current["uv"]);
-    int curCr = WeatherApiInt(current["chance_of_rain"], 0);
-    int curCs = WeatherApiInt(current["chance_of_snow"], 0);
-    cur.PoP = (curCr > curCs ? curCr : curCs) / 100.0f;
-    bool curIsDay = WeatherApiInt(current["is_day"], 1) != 0;
-    WeatherApiFillCondition(current["condition"], curIsDay, cur);
-
-    // Sunrise / Sunset из astro первого дня.
-    char day0Date[16];
-    WeatherApiCopyText(day0["date"], day0Date, sizeof(day0Date));
-    JsonVariant astro = day0["astro"];
-    char srBuf[24];
-    char ssBuf[24];
-    WeatherApiCopyText(astro["sunrise"], srBuf, sizeof(srBuf));
-    WeatherApiCopyText(astro["sunset"], ssBuf, sizeof(ssBuf));
-    cur.Sunrise = WeatherApiParseAstro(day0Date, srBuf);
-    cur.Sunset = WeatherApiParseAstro(day0Date, ssBuf);
-
-    // ==================== HOURLY ====================
-    int hCount = min((int)hours.size(), max_readings);
-    for (int r = 0; r < hCount; r++) {
-        Forecast_record_type& rec = WxForecast[r];
-        SevenTimerClearRecord(rec);
-        JsonVariant h = hours[r];
-
-        char hbuf[24];
-        WeatherApiCopyText(h["time"], hbuf, sizeof(hbuf));
-        int hdt = WeatherApiParseDateTime(hbuf);
-        if (hdt <= 0) {
-            int ep = WeatherApiInt(h["time_epoch"], 0);
-            if (ep > 0) hdt = ep + tzOffset;
-        }
-        rec.Dt = hdt;
+      for (int i = 0; i < _h_count; i++) {
+        Forecast_record_type& rec = WxForecast[i];
         rec.Timezone = tzOffset;
-        rec.lat = lat;
-        rec.lon = lon;
-        rec.Temperature = WeatherApiFloat(h["temp_c"]);
-        rec.FeelsLike = WeatherApiFloat(h["feelslike_c"], rec.Temperature);
-        rec.DewPoint = WeatherApiFloat(h["dewpoint_c"], 0.0f);
-        rec.Humidity = WeatherApiFloat(h["humidity"], 0.0f);
-        rec.Pressure = WeatherApiFloat(h["pressure_mb"], 0.0f);
-        rec.Cloudcover = (int)(WeatherApiFloat(h["cloud"], 0.0f) + 0.5f);
-        float hvis = WeatherApiFloat(h["vis_km"], 0.0f);
-        rec.Visibility = (int)(hvis * 1000.0f + 0.5f);
-        rec.Windspeed = WeatherApiFloat(h["wind_kph"], 0.0f) / 3.6f;
-        rec.Winddir = WeatherApiFloat(h["wind_degree"], 0.0f);
-        rec.Precipitation = WeatherApiFloat(h["precip_mm"], 0.0f);
-        rec.Rainfall = rec.Precipitation;
-        rec.Snowfall = WeatherApiFloat(h["snow_cm"], 0.0f) * 10.0f;
-        rec.UVI = WeatherApiFloat(h["uv"], 0.0f);
-        int cr = WeatherApiInt(h["chance_of_rain"], 0);
-        int cs = WeatherApiInt(h["chance_of_snow"], 0);
-        rec.PoP = (cr > cs ? cr : cs) / 100.0f;
-        bool isDay = WeatherApiInt(h["is_day"], 1) != 0;
-        WeatherApiFillCondition(h["condition"], isDay, rec);
-    }
-    for (int r = hCount; r < max_readings; r++) SevenTimerClearRecord(WxForecast[r]);
+        rec.lat = _locLat;
+        rec.lon = _locLon;
+        if (!(_hourTimeMask & (1u << i)) && rec.Dt > 0) rec.Dt += tzOffset;
+      }
+      for (int i = _h_count; i < max_readings; i++) SevenTimerClearRecord(WxForecast[i]);
 
-    // ==================== DAILY ====================
-    int dCount = min((int)daysVar.size(), max_dayly_readings);
-    for (int r = 0; r < dCount; r++) {
-        Forecast_record_type& rec = Daily[r];
-        SevenTimerClearRecord(rec);
-        JsonVariant dayItem = daysVar[r];
-        JsonVariant d = dayItem["day"];
-
-        char dateBuf[16];
-        WeatherApiCopyText(dayItem["date"], dateBuf, sizeof(dateBuf));
-        rec.Dt = WeatherApiParseDateNoon(dateBuf);
+      for (int i = 0; i < _d_count; i++) {
+        Forecast_record_type& rec = Daily[i];
         rec.Timezone = tzOffset;
-        rec.lat = lat;
-        rec.lon = lon;
-        rec.High = WeatherApiFloat(d["maxtemp_c"], 0.0f);
-        rec.Low = WeatherApiFloat(d["mintemp_c"], 0.0f);
-        rec.Temperature = WeatherApiFloat(d["avgtemp_c"], 0.0f);
-        rec.Humidity = WeatherApiFloat(d["avghumidity"], 0.0f);
-        rec.Windspeed = WeatherApiFloat(d["maxwind_kph"], 0.0f) / 3.6f;
-        float dvis = WeatherApiFloat(d["avgvis_km"], 0.0f);
-        rec.Visibility = (int)(dvis * 1000.0f + 0.5f);
-        rec.Precipitation = WeatherApiFloat(d["totalprecip_mm"], 0.0f);
-        rec.Rainfall = rec.Precipitation;
-        rec.Snowfall = WeatherApiFloat(d["totalsnow_cm"], 0.0f) * 10.0f;
-        rec.UVI = WeatherApiFloat(d["uv"], 0.0f);
-        int cr = WeatherApiInt(d["daily_chance_of_rain"], 0);
-        int cs = WeatherApiInt(d["daily_chance_of_snow"], 0);
-        rec.PoP = (cr > cs ? cr : cs) / 100.0f;
-        WeatherApiFillCondition(d["condition"], true, rec);
-    }
-    for (int r = dCount; r < max_dayly_readings; r++) SevenTimerClearRecord(Daily[r]);
+        rec.lat = _locLat;
+        rec.lon = _locLon;
+      }
+      for (int i = _d_count; i < max_dayly_readings; i++) SevenTimerClearRecord(Daily[i]);
 
-    // Тренд давления (как у Open-Meteo)
-    float pressure_trend = 0.0f;
-    if (hCount >= 3 && WxForecast[2].Dt != 0) {
+      float pressure_trend = 0.0f;
+      if (_h_count >= 3 && WxForecast[2].Dt != 0) {
         pressure_trend = WxForecast[0].Pressure - WxForecast[2].Pressure;
-    } else if (hCount >= 2 && WxForecast[1].Dt != 0) {
+      } else if (_h_count >= 2 && WxForecast[1].Dt != 0) {
         pressure_trend = WxForecast[0].Pressure - WxForecast[1].Pressure;
-    }
-    pressure_trend = ((int)(pressure_trend * 10)) / 10.0f;
-    cur.Trend = "=";
-    if (pressure_trend > 0) cur.Trend = "+";
-    if (pressure_trend < 0) cur.Trend = "-";
-    if (pressure_trend == 0) cur.Trend = "0";
+      }
+      pressure_trend = ((int)(pressure_trend * 10)) / 10.0f;
+      cur.Trend = "=";
+      if (pressure_trend > 0) cur.Trend = "+";
+      if (pressure_trend < 0) cur.Trend = "-";
+      if (pressure_trend == 0) cur.Trend = "0";
 
-    if (print) {
+      if (_print) {
         DEBUG(SIMBOL_INFO, "[WEATHERAPI] Timezone: ", String(cur.Timezone));
         DEBUG(SIMBOL_INFO, "[WEATHERAPI] Dt: ", ConvertUnixTime(cur.Dt));
         DEBUG(SIMBOL_INFO, "[WEATHERAPI] Temp: ", cur.Temperature, "°C");
         DEBUG(SIMBOL_INFO, "[WEATHERAPI] Icon: ", cur.Icon);
-        DEBUG(SIMBOL_INFO, "[WEATHERAPI] Hourly: ", String(hCount));
-        DEBUG(SIMBOL_INFO, "[WEATHERAPI] Daily: ", String(dCount));
+        DEBUG(SIMBOL_INFO, "[WEATHERAPI] Hourly: ", String(_h_count));
+        DEBUG(SIMBOL_INFO, "[WEATHERAPI] Daily: ", String(_d_count));
+      }
+
+      if (_print) DEBUG(SIMBOL_WAR, "[WEATHERAPI][Decode] Done");
+      _result = true;
+      return true;
     }
-    return true;
-}
+
+    bool failed() const { return _failed; }
+    const char* errorText() const { return _errorMsg; }
+    size_t bytesReceived() const { return _bytes; }
+    bool hasApiError() const { return _apiError; }
+
+   private:
+    static const uint8_t WAPI_MAX_DEPTH = 16;
+    static const uint8_t TOKEN_CAP = 128;
+
+    enum : uint8_t {
+      CTX_ROOT = 0,
+      CTX_LOCATION,
+      CTX_CURRENT,
+      CTX_CURRENT_CONDITION,
+      CTX_FORECAST,
+      CTX_FORECASTDAY,
+      CTX_DAY_ITEM,
+      CTX_DAY,
+      CTX_DAY_CONDITION,
+      CTX_ASTRO,
+      CTX_HOUR_ARRAY,
+      CTX_HOUR_ITEM,
+      CTX_HOUR_CONDITION,
+      CTX_ERROR,
+      CTX_SKIP
+    };
+
+    enum : uint8_t {
+      TGT_SKIP = 0,
+      TGT_LOC_LAT,
+      TGT_LOC_LON,
+      TGT_LOC_TIME_EPOCH,
+      TGT_LOC_TIME,
+      TGT_CUR_LAST_TIME_EPOCH,
+      TGT_CUR_LAST_TIME,
+      TGT_CUR_TEMP,
+      TGT_CUR_FEELS,
+      TGT_CUR_DEW,
+      TGT_CUR_HUMIDITY,
+      TGT_CUR_PRESSURE,
+      TGT_CUR_CLOUD,
+      TGT_CUR_WIND_KPH,
+      TGT_CUR_WIND_DEG,
+      TGT_CUR_VIS_KM,
+      TGT_CUR_UV,
+      TGT_CUR_PRECIP_MM,
+      TGT_CUR_CHANCE_RAIN,
+      TGT_CUR_CHANCE_SNOW,
+      TGT_CUR_IS_DAY,
+      TGT_COND_TEXT,
+      TGT_COND_ICON,
+      TGT_COND_CODE,
+      TGT_DAY_DATE,
+      TGT_DAY_MAXTEMP,
+      TGT_DAY_MINTEMP,
+      TGT_DAY_AVGTEMP,
+      TGT_DAY_AVGHUMIDITY,
+      TGT_DAY_MAXWIND_KPH,
+      TGT_DAY_AVGVIS_KM,
+      TGT_DAY_TOTALPRECIP_MM,
+      TGT_DAY_TOTALSNOW_CM,
+      TGT_DAY_UV,
+      TGT_DAY_CHANCE_RAIN,
+      TGT_DAY_CHANCE_SNOW,
+      TGT_ASTRO_SUNRISE,
+      TGT_ASTRO_SUNSET,
+      TGT_HOUR_TIME,
+      TGT_HOUR_TIME_EPOCH,
+      TGT_HOUR_TEMP,
+      TGT_HOUR_FEELS,
+      TGT_HOUR_DEW,
+      TGT_HOUR_HUMIDITY,
+      TGT_HOUR_PRESSURE,
+      TGT_HOUR_CLOUD,
+      TGT_HOUR_VIS_KM,
+      TGT_HOUR_WIND_KPH,
+      TGT_HOUR_WIND_DEG,
+      TGT_HOUR_PRECIP_MM,
+      TGT_HOUR_SNOW_CM,
+      TGT_HOUR_UV,
+      TGT_HOUR_CHANCE_RAIN,
+      TGT_HOUR_CHANCE_SNOW,
+      TGT_HOUR_IS_DAY,
+      TGT_ERR_CODE,
+      TGT_ERR_MESSAGE
+    };
+
+    enum : uint32_t {
+      CUR_BIT_TEMP = 1u << 0,
+      CUR_BIT_FEELS = 1u << 1,
+      CUR_BIT_DEW = 1u << 2,
+      CUR_BIT_HUM = 1u << 3,
+      CUR_BIT_PRESS = 1u << 4,
+      CUR_BIT_CLOUD = 1u << 5,
+      CUR_BIT_WIND = 1u << 6,
+      CUR_BIT_WIND_DEG = 1u << 7,
+      CUR_BIT_VIS = 1u << 8,
+      CUR_BIT_PRECIP = 1u << 9,
+      CUR_BIT_UV = 1u << 10,
+      CUR_BITS_ALL = (1u << 11) - 1,
+      HOUR_BIT_TEMP = 1u << 0,
+      HOUR_BIT_FEELS = 1u << 1,
+      DAY_BIT_MAXTEMP = 1u << 0,
+      DAY_BIT_MINTEMP = 1u << 1
+    };
+
+    enum : uint8_t { KIND_OBJ = 0, KIND_ARR = 1 };
+
+    enum : uint8_t {
+      FS_OBJ_FIRST_KEY_OR_END = 0,
+      FS_OBJ_KEY,
+      FS_OBJ_COLON,
+      FS_OBJ_VALUE,
+      FS_OBJ_COMMA_OR_END,
+      FS_ARR_FIRST_VALUE_OR_END,
+      FS_ARR_VALUE,
+      FS_ARR_COMMA_OR_END
+    };
+
+    enum : uint8_t { SC_STRING = 0, SC_NUMBER, SC_TRUE, SC_FALSE, SC_NULL };
+
+    enum : uint8_t { MODE_NORMAL = 0, MODE_STRING, MODE_NUMBER, MODE_LITERAL };
+
+    enum : uint8_t {
+      NUM_NONE = 0,
+      NUM_SIGN,
+      NUM_ZERO,
+      NUM_INT,
+      NUM_DOT,
+      NUM_FRAC,
+      NUM_EXP,
+      NUM_EXP_SIGN,
+      NUM_EXP_DIGITS
+    };
+
+    enum : uint8_t { STR_ESC_NONE = 0, STR_ESC_SLASH, STR_ESC_UHEX };
+
+    struct Frame {
+      uint8_t ctx;
+      uint8_t kind;
+      uint8_t state;
+      uint16_t index;
+    };
+
+    bool _print;
+    int16_t& _errCode;
+    String& _errStr;
+
+    bool _finished = false;
+    bool _result = false;
+    bool _failed = false;
+    const char* _errorMsg = nullptr;
+    size_t _bytes = 0;
+
+    // JSON tokenizer / parser state
+    uint8_t _mode = MODE_NORMAL;
+    uint8_t _depth = 0;
+    Frame _frames[WAPI_MAX_DEPTH];
+    bool _rootStarted = false;
+    bool _rootCompleted = false;
+    bool _rootIsObject = false;
+    uint8_t _pendingScalar = TGT_SKIP;
+    uint8_t _pendingContainer = CTX_SKIP;
+
+    // Текущий строковый токен (ключ, время, текст, URL иконки).
+    char _tokBuf[TOKEN_CAP];
+    uint8_t _tokLen = 0;
+    bool _tokOverflow = false;
+    uint8_t _strEsc = STR_ESC_NONE;
+    uint8_t _strHexLeft = 0;
+    uint16_t _strCode = 0;
+
+    uint8_t _numState = NUM_NONE;
+    bool _numNeg = false;
+    double _numMantissa = 0;
+    int _numFracDigits = 0;
+    int _numExpValue = 0;
+    bool _numExpNeg = false;
+
+    uint8_t _litType = SC_TRUE;
+    uint8_t _litPos = 0;
+
+    // WeatherAPI data state
+    float _locLat = 0.0f;
+    float _locLon = 0.0f;
+    int _locTimePseudo = 0;
+    int _locTimeEpoch = 0;
+    int _updTimePseudo = 0;
+    int _updTimeEpoch = 0;
+    bool _sawLocation = false;
+    bool _sawCurrent = false;
+    bool _sawForecast = false;
+    bool _sawForecastDay = false;
+    bool _sawHourArray = false;
+    bool _currentDone = false;
+
+    uint32_t _curSeen = 0;
+    bool _curCondValid = false;
+    int _curCr = 0;
+    int _curCs = 0;
+    bool _curIsDay = true;
+
+    int _hourIndex = 0;
+    uint32_t _hourSeen = 0;
+    bool _hourCondValid = false;
+    int _hourCr = 0;
+    int _hourCs = 0;
+    bool _hourIsDay = true;
+    bool _hourTimeOk = false;
+    uint32_t _hourTimeMask = 0;
+    int _h_count = 0;
+    uint16_t _hoursTotal = 0;
+
+    int _dayIndex = 0;
+    uint32_t _daySeen = 0;
+    bool _dayCondValid = false;
+    int _dayCr = 0;
+    int _dayCs = 0;
+    bool _dayDateOk = false;
+    bool _dayObjDone = false;
+    int _d_count = 0;
+    uint16_t _daysTotal = 0;
+
+    char _day0Date[16];
+    char _sunrise[24];
+    char _sunset[24];
+
+    int _condCode = -1;
+    uint8_t _condIconMode = 0;
+    bool _condCodeSeen = false;
+    bool _condTextSeen = false;
+    bool _condAny = false;
+
+    bool _apiError = false;
+    int _apiCode = 0;
+    char _apiMsg[128];
+
+    bool fail(const char* msg) {
+      if (!_failed) {
+        _failed = true;
+        _errorMsg = msg;
+        _errCode = -1;
+        _errStr = msg;
+      }
+      return false;
+    }
+
+    void applyApiError() {
+      if (_apiCode > 0) _errCode = (int16_t)_apiCode;
+      if (_apiMsg[0]) {
+        _errStr = _apiMsg;
+      } else if (_apiCode > 0) {
+        _errStr = "WeatherAPI error ";
+        _errStr += _apiCode;
+      } else {
+        if (_errCode == 0) _errCode = -1;
+        if (!_errStr.length()) _errStr = "WeatherAPI error";
+      }
+      DEBUG(SIMBOL_ERR, "[WEATHERAPI] API error code=", _apiCode, "");
+      DEBUG(SIMBOL_ERR, "[WEATHERAPI] API error message: ", _apiMsg);
+    }
+
+    int computeTzOffset() const {
+      int tzOffset = settings.timeZone * 3600;
+      int tzDiff = 0;
+      bool hasTzDiff = false;
+      if (_locTimePseudo > 0 && _locTimeEpoch > 0) {
+        tzDiff = _locTimePseudo - _locTimeEpoch;
+        hasTzDiff = true;
+      } else if (_updTimePseudo > 0 && _updTimeEpoch > 0) {
+        tzDiff = _updTimePseudo - _updTimeEpoch;
+        hasTzDiff = true;
+      }
+      if (hasTzDiff && tzDiff >= -14 * 3600 && tzDiff <= 14 * 3600) {
+        int q = (tzDiff + (tzDiff >= 0 ? 450 : -450)) / 900;
+        tzOffset = q * 900;
+      }
+      return tzOffset;
+    }
+
+    static int toIntValue(double v) {
+      if (v > 2147483647.0) return 2147483647;
+      if (v < -2147483648.0) return -2147483647 - 1;
+      return (int)(v >= 0 ? v + 0.5 : v - 0.5);
+    }
+
+    static int roundToInt(float v) {
+      return (int)(v >= 0 ? v + 0.5f : v - 0.5f);
+    }
+
+    static bool isObjectCtx(uint8_t ctx) {
+      return ctx == CTX_LOCATION || ctx == CTX_CURRENT ||
+             ctx == CTX_CURRENT_CONDITION || ctx == CTX_FORECAST ||
+             ctx == CTX_DAY_ITEM || ctx == CTX_DAY || ctx == CTX_DAY_CONDITION ||
+             ctx == CTX_ASTRO || ctx == CTX_HOUR_ITEM || ctx == CTX_HOUR_CONDITION ||
+             ctx == CTX_ERROR;
+    }
+
+    static bool isArrayCtx(uint8_t ctx) {
+      return ctx == CTX_FORECASTDAY || ctx == CTX_HOUR_ARRAY;
+    }
+
+    static void copyField(char* dst, size_t cap, const char* src) {
+      if (!dst || !cap) return;
+      size_t i = 0;
+      if (src) {
+        while (i + 1 < cap && src[i]) {
+          dst[i] = src[i];
+          i++;
+        }
+      }
+      dst[i] = '\0';
+    }
+
+    void appendTok(char c) {
+      if (_tokLen + 1 < TOKEN_CAP) {
+        _tokBuf[_tokLen++] = c;
+        _tokBuf[_tokLen] = '\0';
+      } else {
+        _tokOverflow = true;
+      }
+    }
+
+    void appendTokUtf8(uint16_t cp) {
+      size_t len = _tokLen;
+      if (cp <= 0x7F) {
+        appendTok((char)cp);
+        return;
+      } else if (cp <= 0x7FF) {
+        if (len + 2 < TOKEN_CAP) {
+          _tokBuf[len++] = (char)(0xC0 | (cp >> 6));
+          _tokBuf[len++] = (char)(0x80 | (cp & 0x3F));
+          _tokLen = (uint8_t)len;
+          _tokBuf[_tokLen] = '\0';
+        } else {
+          _tokOverflow = true;
+        }
+      } else {
+        if (len + 3 < TOKEN_CAP) {
+          _tokBuf[len++] = (char)(0xE0 | (cp >> 12));
+          _tokBuf[len++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+          _tokBuf[len++] = (char)(0x80 | (cp & 0x3F));
+          _tokLen = (uint8_t)len;
+          _tokBuf[_tokLen] = '\0';
+        } else {
+          _tokOverflow = true;
+        }
+      }
+    }
+
+    static int hexVal(char c) {
+      if (c >= '0' && c <= '9') return c - '0';
+      if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+      if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+      return -1;
+    }
+
+    void startString() {
+      _mode = MODE_STRING;
+      _tokLen = 0;
+      _tokBuf[0] = '\0';
+      _tokOverflow = false;
+      _strEsc = STR_ESC_NONE;
+      _strHexLeft = 0;
+      _strCode = 0;
+    }
+
+    void startLiteral(uint8_t type, char first) {
+      (void)first;
+      _mode = MODE_LITERAL;
+      _litType = type;
+      _litPos = 1;
+    }
+
+    void startNumber(char c) {
+      _mode = MODE_NUMBER;
+      _numNeg = false;
+      _numMantissa = 0;
+      _numFracDigits = 0;
+      _numExpValue = 0;
+      _numExpNeg = false;
+      if (c == '-') {
+        _numNeg = true;
+        _numState = NUM_SIGN;
+      } else if (c == '0') {
+        _numState = NUM_ZERO;
+      } else {
+        _numState = NUM_INT;
+        _numMantissa = (double)(c - '0');
+      }
+    }
+
+    bool consumeStringByte(char c) {
+      if (_strEsc == STR_ESC_NONE) {
+        if (c == '"') {
+          _mode = MODE_NORMAL;
+          handleStringToken(_tokBuf, _tokLen, _tokOverflow);
+          return !_failed;
+        }
+        if (c == '\\') {
+          _strEsc = STR_ESC_SLASH;
+          return true;
+        }
+        if ((unsigned char)c < 0x20) return fail("WeatherAPI: control char in string");
+        appendTok(c);
+        return true;
+      }
+
+      if (_strEsc == STR_ESC_SLASH) {
+        switch (c) {
+          case '"': appendTok('"'); break;
+          case '\\': appendTok('\\'); break;
+          case '/': appendTok('/'); break;
+          case 'b': appendTok('\b'); break;
+          case 'f': appendTok('\f'); break;
+          case 'n': appendTok('\n'); break;
+          case 'r': appendTok('\r'); break;
+          case 't': appendTok('\t'); break;
+          case 'u':
+            _strEsc = STR_ESC_UHEX;
+            _strHexLeft = 4;
+            _strCode = 0;
+            return true;
+          default:
+            return fail("WeatherAPI: bad string escape");
+        }
+        _strEsc = STR_ESC_NONE;
+        return true;
+      }
+
+      int hv = hexVal(c);
+      if (hv < 0) return fail("WeatherAPI: bad unicode escape");
+      _strCode = (uint16_t)((_strCode << 4) | (uint16_t)hv);
+      _strHexLeft--;
+      if (_strHexLeft == 0) {
+        appendTokUtf8(_strCode);
+        _strEsc = STR_ESC_NONE;
+      }
+      return true;
+    }
+
+    bool consumeLiteralByte(char c) {
+      const char* want = "null";
+      if (_litType == SC_TRUE) want = "true";
+      else if (_litType == SC_FALSE) want = "false";
+      if (want[_litPos] == '\0' || c != want[_litPos]) return fail("WeatherAPI: invalid literal");
+      _litPos++;
+      if (want[_litPos] == '\0') {
+        _mode = MODE_NORMAL;
+        handleLiteral(_litType);
+        return !_failed;
+      }
+      return true;
+    }
+
+    int consumeNumberByte(char c) {
+      if (c >= '0' && c <= '9') {
+        int d = c - '0';
+        switch (_numState) {
+          case NUM_SIGN:
+            _numMantissa = (double)d;
+            _numState = (d == 0) ? NUM_ZERO : NUM_INT;
+            return 0;
+          case NUM_ZERO:
+            return fail("WeatherAPI: leading zero in number") ? 0 : -1;
+          case NUM_INT:
+            _numMantissa = _numMantissa * 10.0 + d;
+            return 0;
+          case NUM_DOT:
+            _numMantissa = _numMantissa * 10.0 + d;
+            _numFracDigits = 1;
+            _numState = NUM_FRAC;
+            return 0;
+          case NUM_FRAC:
+            if (_numFracDigits < 350) {
+              _numMantissa = _numMantissa * 10.0 + d;
+              _numFracDigits++;
+            }
+            return 0;
+          case NUM_EXP:
+            _numExpValue = d;
+            _numState = NUM_EXP_DIGITS;
+            return 0;
+          case NUM_EXP_SIGN:
+            _numExpValue = d;
+            _numState = NUM_EXP_DIGITS;
+            return 0;
+          case NUM_EXP_DIGITS:
+            if (_numExpValue < 10000) _numExpValue = _numExpValue * 10 + d;
+            return 0;
+          default:
+            return -1;
+        }
+      }
+
+      if (c == '.') {
+        if (_numState == NUM_ZERO || _numState == NUM_INT) {
+          _numState = NUM_DOT;
+          return 0;
+        }
+        return fail("WeatherAPI: bad decimal point") ? 0 : -1;
+      }
+
+      if (c == 'e' || c == 'E') {
+        if (_numState == NUM_ZERO || _numState == NUM_INT || _numState == NUM_FRAC) {
+          _numState = NUM_EXP;
+          _numExpValue = 0;
+          _numExpNeg = false;
+          return 0;
+        }
+        return fail("WeatherAPI: bad exponent") ? 0 : -1;
+      }
+
+      if (c == '+' || c == '-') {
+        if (_numState == NUM_EXP) {
+          if (c == '-') _numExpNeg = true;
+          _numState = NUM_EXP_SIGN;
+          return 0;
+        }
+        return fail("WeatherAPI: bad number sign") ? 0 : -1;
+      }
+
+      if (_numState != NUM_ZERO && _numState != NUM_INT &&
+          _numState != NUM_FRAC && _numState != NUM_EXP_DIGITS) {
+        return fail("WeatherAPI: incomplete number") ? 0 : -1;
+      }
+
+      finalizeNumber();
+      if (_failed) return -1;
+      return 1;
+    }
+
+    void finalizeNumber() {
+      int exp = (_numExpNeg ? -_numExpValue : _numExpValue) - _numFracDigits;
+      double v;
+      if (_numMantissa == 0.0) {
+        v = 0.0;
+      } else {
+        v = _numMantissa;
+        if (exp != 0) v *= pow(10.0, (double)exp);
+      }
+      if (_numNeg) v = -v;
+      _numState = NUM_NONE;
+      _mode = MODE_NORMAL;
+      handleNumber(v);
+    }
+
+    bool feedByte(char c) {
+      for (;;) {
+        if (_failed) return false;
+
+        if (_mode == MODE_STRING) return consumeStringByte(c);
+        if (_mode == MODE_LITERAL) return consumeLiteralByte(c);
+        if (_mode == MODE_NUMBER) {
+          int r = consumeNumberByte(c);
+          if (r < 0) return false;
+          if (r == 0) return true;
+          continue;
+        }
+
+        if (c == ' ' || c == '\n' || c == '\r' || c == '\t') return true;
+        if (_rootCompleted) return fail("WeatherAPI: trailing data after JSON");
+        switch (c) {
+          case '{': return handleBeginObj();
+          case '}': return handleEndObj();
+          case '[': return handleBeginArr();
+          case ']': return handleEndArr();
+          case ':': return handleColon();
+          case ',': return handleComma();
+          case '"': startString(); return true;
+          case 't': startLiteral(SC_TRUE, c); return true;
+          case 'f': startLiteral(SC_FALSE, c); return true;
+          case 'n': startLiteral(SC_NULL, c); return true;
+          default:
+            if (c == '-' || (c >= '0' && c <= '9')) {
+              startNumber(c);
+              return true;
+            }
+            return fail("WeatherAPI: unexpected character");
+        }
+      }
+    }
+
+    bool pushFrame(uint8_t ctx, uint8_t kind) {
+      if (_depth >= WAPI_MAX_DEPTH) return fail("WeatherAPI: depth exceeded");
+      Frame& f = _frames[_depth++];
+      f.ctx = ctx;
+      f.kind = kind;
+      f.state = (kind == KIND_OBJ) ? FS_OBJ_FIRST_KEY_OR_END : FS_ARR_FIRST_VALUE_OR_END;
+      f.index = 0;
+      return true;
+    }
+
+    bool handleBeginObj() {
+      if (_depth == 0) {
+        if (_rootStarted || _rootCompleted) return fail("WeatherAPI: unexpected root object");
+        _rootStarted = true;
+        _rootIsObject = true;
+        return pushFrame(CTX_ROOT, KIND_OBJ);
+      }
+
+      Frame& parent = _frames[_depth - 1];
+      uint8_t ctx = CTX_SKIP;
+
+      if (parent.kind == KIND_OBJ) {
+        if (parent.state != FS_OBJ_VALUE) return fail("WeatherAPI: unexpected object");
+        if (isObjectCtx(_pendingContainer)) ctx = _pendingContainer;
+        _pendingScalar = TGT_SKIP;
+        _pendingContainer = CTX_SKIP;
+      } else {
+        if (parent.state != FS_ARR_FIRST_VALUE_OR_END && parent.state != FS_ARR_VALUE)
+          return fail("WeatherAPI: unexpected object in array");
+        _pendingScalar = TGT_SKIP;
+        _pendingContainer = CTX_SKIP;
+        if (parent.ctx == CTX_FORECASTDAY) {
+          if (parent.index < max_dayly_readings) {
+            _dayIndex = parent.index;
+            _dayDateOk = false;
+            _dayObjDone = false;
+            _daySeen = 0;
+            _dayCondValid = false;
+            _dayCr = 0;
+            _dayCs = 0;
+            if (_dayIndex == 0) _day0Date[0] = '\0';
+            SevenTimerClearRecord(Daily[_dayIndex]);
+            ctx = CTX_DAY_ITEM;
+          }
+        } else if (parent.ctx == CTX_HOUR_ARRAY) {
+          if (parent.index < max_readings) {
+            _hourIndex = parent.index;
+            _hourSeen = 0;
+            _hourCondValid = false;
+            _hourCr = 0;
+            _hourCs = 0;
+            _hourIsDay = true;
+            _hourTimeOk = false;
+            SevenTimerClearRecord(WxForecast[_hourIndex]);
+            ctx = CTX_HOUR_ITEM;
+          }
+        }
+      }
+
+      if (ctx == CTX_LOCATION) {
+        _sawLocation = true;
+      } else if (ctx == CTX_CURRENT) {
+        _sawCurrent = true;
+        _currentDone = false;
+        _curSeen = 0;
+        _curCondValid = false;
+        _curCr = 0;
+        _curCs = 0;
+        _curIsDay = true;
+        SevenTimerClearRecord(WxConditions[0]);
+      } else if (ctx == CTX_FORECAST) {
+        _sawForecast = true;
+      } else if (ctx == CTX_DAY) {
+        _daySeen = 0;
+        _dayCondValid = false;
+        _dayCr = 0;
+        _dayCs = 0;
+        _dayObjDone = false;
+      } else if (ctx == CTX_CURRENT_CONDITION || ctx == CTX_HOUR_CONDITION ||
+                 ctx == CTX_DAY_CONDITION) {
+        _condCode = -1;
+        _condIconMode = 0;
+        _condCodeSeen = false;
+        _condTextSeen = false;
+        _condAny = false;
+      } else if (ctx == CTX_ASTRO) {
+        _sunrise[0] = '\0';
+        _sunset[0] = '\0';
+      } else if (ctx == CTX_ERROR) {
+        _apiCode = 0;
+        _apiMsg[0] = '\0';
+      }
+
+      return pushFrame(ctx, KIND_OBJ);
+    }
+
+    bool handleEndObj() {
+      if (_depth == 0) return fail("WeatherAPI: unexpected }");
+      Frame f = _frames[_depth - 1];
+      if (f.kind != KIND_OBJ) return fail("WeatherAPI: unexpected }");
+      if (f.state != FS_OBJ_FIRST_KEY_OR_END && f.state != FS_OBJ_COMMA_OR_END)
+        return fail("WeatherAPI: unexpected }");
+
+      _depth--;
+
+      if (f.ctx == CTX_CURRENT) {
+        if ((_curSeen & CUR_BITS_ALL) != CUR_BITS_ALL || !_curCondValid)
+          return fail("WeatherAPI: неполные данные current");
+        Forecast_record_type& cur = WxConditions[0];
+        cur.PoP = (_curCr > _curCs ? _curCr : _curCs) / 100.0f;
+        char icon[4];
+        WeatherApiConditionToIcon(_condCode, cur.Description.c_str(), _condIconMode,
+                                  _curIsDay, icon);
+        cur.Icon = icon;
+        cur.IsDay = (icon[2] == 'd');
+        _currentDone = true;
+      } else if (f.ctx == CTX_HOUR_ITEM) {
+        if (!(_hourSeen & HOUR_BIT_TEMP) || !_hourCondValid || !_hourTimeOk)
+          return fail("WeatherAPI: неполные данные почасового прогноза");
+        Forecast_record_type& rec = WxForecast[_hourIndex];
+        if (!(_hourSeen & HOUR_BIT_FEELS)) rec.FeelsLike = rec.Temperature;
+        rec.PoP = (_hourCr > _hourCs ? _hourCr : _hourCs) / 100.0f;
+        char icon[4];
+        WeatherApiConditionToIcon(_condCode, rec.Description.c_str(), _condIconMode,
+                                  _hourIsDay, icon);
+        rec.Icon = icon;
+        rec.IsDay = (icon[2] == 'd');
+        if (_hourIndex + 1 > _h_count) _h_count = _hourIndex + 1;
+      } else if (f.ctx == CTX_DAY) {
+        if ((_daySeen & (DAY_BIT_MAXTEMP | DAY_BIT_MINTEMP)) !=
+                (DAY_BIT_MAXTEMP | DAY_BIT_MINTEMP) ||
+            !_dayCondValid)
+          return fail("WeatherAPI: неполные данные дня прогноза");
+        Forecast_record_type& rec = Daily[_dayIndex];
+        rec.PoP = (_dayCr > _dayCs ? _dayCr : _dayCs) / 100.0f;
+        char icon[4];
+        WeatherApiConditionToIcon(_condCode, rec.Description.c_str(), _condIconMode,
+                                  true, icon);
+        rec.Icon = icon;
+        rec.IsDay = (icon[2] == 'd');
+        _dayObjDone = true;
+      } else if (f.ctx == CTX_DAY_ITEM) {
+        if (!_dayDateOk) return fail("WeatherAPI: отсутствует дата дня прогноза");
+        if (!_dayObjDone) return fail("WeatherAPI: неполные данные дня прогноза");
+        if (_dayIndex + 1 > _d_count) _d_count = _dayIndex + 1;
+      } else if (f.ctx == CTX_CURRENT_CONDITION) {
+        _curCondValid = _condAny;
+      } else if (f.ctx == CTX_HOUR_CONDITION) {
+        _hourCondValid = _condAny;
+      } else if (f.ctx == CTX_DAY_CONDITION) {
+        _dayCondValid = _condAny;
+      } else if (f.ctx == CTX_ERROR) {
+        _apiError = true;
+      }
+
+      if (_failed) return false;
+
+      if (_depth == 0) {
+        _rootCompleted = true;
+        return true;
+      }
+
+      Frame& parent = _frames[_depth - 1];
+      if (parent.kind == KIND_OBJ) {
+        if (parent.state != FS_OBJ_VALUE) return fail("WeatherAPI: object value state");
+        parent.state = FS_OBJ_COMMA_OR_END;
+      } else {
+        if (parent.state != FS_ARR_FIRST_VALUE_OR_END && parent.state != FS_ARR_VALUE)
+          return fail("WeatherAPI: object array state");
+        parent.state = FS_ARR_COMMA_OR_END;
+        parent.index++;
+      }
+      return true;
+    }
+
+    bool handleBeginArr() {
+      if (_depth == 0) {
+        if (_rootStarted || _rootCompleted) return fail("WeatherAPI: unexpected root array");
+        _rootStarted = true;
+        return pushFrame(CTX_SKIP, KIND_ARR);
+      }
+
+      Frame& parent = _frames[_depth - 1];
+      uint8_t ctx = CTX_SKIP;
+
+      if (parent.kind == KIND_OBJ) {
+        if (parent.state != FS_OBJ_VALUE) return fail("WeatherAPI: unexpected array");
+        if (isArrayCtx(_pendingContainer)) ctx = _pendingContainer;
+        _pendingScalar = TGT_SKIP;
+        _pendingContainer = CTX_SKIP;
+      } else {
+        if (parent.state != FS_ARR_FIRST_VALUE_OR_END && parent.state != FS_ARR_VALUE)
+          return fail("WeatherAPI: unexpected array in array");
+        _pendingScalar = TGT_SKIP;
+        _pendingContainer = CTX_SKIP;
+      }
+
+      if (ctx == CTX_FORECASTDAY) {
+        _sawForecastDay = true;
+        _daysTotal = 0;
+        _d_count = 0;
+      } else if (ctx == CTX_HOUR_ARRAY) {
+        _sawHourArray = true;
+        _hoursTotal = 0;
+        _hourTimeMask = 0;
+        _h_count = 0;
+      }
+
+      return pushFrame(ctx, KIND_ARR);
+    }
+
+    bool handleEndArr() {
+      if (_depth == 0) return fail("WeatherAPI: unexpected ]");
+      Frame f = _frames[_depth - 1];
+      if (f.kind != KIND_ARR) return fail("WeatherAPI: unexpected ]");
+      if (f.state != FS_ARR_FIRST_VALUE_OR_END && f.state != FS_ARR_COMMA_OR_END)
+        return fail("WeatherAPI: unexpected ]");
+
+      _depth--;
+      if (f.ctx == CTX_FORECASTDAY) {
+        _daysTotal = f.index;
+      } else if (f.ctx == CTX_HOUR_ARRAY) {
+        _hoursTotal = f.index;
+        if (_hoursTotal == 0) return fail("WeatherAPI: отсутствует почасовой прогноз");
+      }
+
+      if (_depth == 0) {
+        _rootCompleted = true;
+        return true;
+      }
+
+      Frame& parent = _frames[_depth - 1];
+      if (parent.kind == KIND_OBJ) {
+        if (parent.state != FS_OBJ_VALUE) return fail("WeatherAPI: array value state");
+        parent.state = FS_OBJ_COMMA_OR_END;
+      } else {
+        if (parent.state != FS_ARR_FIRST_VALUE_OR_END && parent.state != FS_ARR_VALUE)
+          return fail("WeatherAPI: array array state");
+        parent.state = FS_ARR_COMMA_OR_END;
+        parent.index++;
+      }
+      return true;
+    }
+
+    bool handleColon() {
+      if (_depth == 0) return fail("WeatherAPI: unexpected :");
+      Frame& f = _frames[_depth - 1];
+      if (f.kind != KIND_OBJ || f.state != FS_OBJ_COLON) return fail("WeatherAPI: unexpected :");
+      f.state = FS_OBJ_VALUE;
+      return true;
+    }
+
+    bool handleComma() {
+      if (_depth == 0) return fail("WeatherAPI: unexpected ,");
+      Frame& f = _frames[_depth - 1];
+      if (f.kind == KIND_OBJ && f.state == FS_OBJ_COMMA_OR_END) {
+        f.state = FS_OBJ_KEY;
+        return true;
+      }
+      if (f.kind == KIND_ARR && f.state == FS_ARR_COMMA_OR_END) {
+        f.state = FS_ARR_VALUE;
+        return true;
+      }
+      return fail("WeatherAPI: unexpected ,");
+    }
+
+    void classifyKey(uint8_t parentCtx, const char* key, size_t len, bool overflow) {
+      _pendingScalar = TGT_SKIP;
+      _pendingContainer = CTX_SKIP;
+      if (overflow) return;
+      if (strlen(key) != len) return;
+
+      if (parentCtx == CTX_ROOT) {
+        if (!strcmp(key, "location")) _pendingContainer = CTX_LOCATION;
+        else if (!strcmp(key, "current")) _pendingContainer = CTX_CURRENT;
+        else if (!strcmp(key, "forecast")) _pendingContainer = CTX_FORECAST;
+        else if (!strcmp(key, "error")) _pendingContainer = CTX_ERROR;
+      } else if (parentCtx == CTX_LOCATION) {
+        if (!strcmp(key, "lat")) _pendingScalar = TGT_LOC_LAT;
+        else if (!strcmp(key, "lon")) _pendingScalar = TGT_LOC_LON;
+        else if (!strcmp(key, "localtime_epoch")) _pendingScalar = TGT_LOC_TIME_EPOCH;
+        else if (!strcmp(key, "localtime")) _pendingScalar = TGT_LOC_TIME;
+      } else if (parentCtx == CTX_CURRENT) {
+        if (!strcmp(key, "last_updated_epoch")) _pendingScalar = TGT_CUR_LAST_TIME_EPOCH;
+        else if (!strcmp(key, "last_updated")) _pendingScalar = TGT_CUR_LAST_TIME;
+        else if (!strcmp(key, "temp_c")) _pendingScalar = TGT_CUR_TEMP;
+        else if (!strcmp(key, "feelslike_c")) _pendingScalar = TGT_CUR_FEELS;
+        else if (!strcmp(key, "dewpoint_c")) _pendingScalar = TGT_CUR_DEW;
+        else if (!strcmp(key, "humidity")) _pendingScalar = TGT_CUR_HUMIDITY;
+        else if (!strcmp(key, "pressure_mb")) _pendingScalar = TGT_CUR_PRESSURE;
+        else if (!strcmp(key, "cloud")) _pendingScalar = TGT_CUR_CLOUD;
+        else if (!strcmp(key, "wind_kph")) _pendingScalar = TGT_CUR_WIND_KPH;
+        else if (!strcmp(key, "wind_degree")) _pendingScalar = TGT_CUR_WIND_DEG;
+        else if (!strcmp(key, "vis_km")) _pendingScalar = TGT_CUR_VIS_KM;
+        else if (!strcmp(key, "uv")) _pendingScalar = TGT_CUR_UV;
+        else if (!strcmp(key, "precip_mm")) _pendingScalar = TGT_CUR_PRECIP_MM;
+        else if (!strcmp(key, "chance_of_rain")) _pendingScalar = TGT_CUR_CHANCE_RAIN;
+        else if (!strcmp(key, "chance_of_snow")) _pendingScalar = TGT_CUR_CHANCE_SNOW;
+        else if (!strcmp(key, "is_day")) _pendingScalar = TGT_CUR_IS_DAY;
+        else if (!strcmp(key, "condition")) _pendingContainer = CTX_CURRENT_CONDITION;
+      } else if (parentCtx == CTX_CURRENT_CONDITION) {
+        if (!strcmp(key, "text")) _pendingScalar = TGT_COND_TEXT;
+        else if (!strcmp(key, "icon")) _pendingScalar = TGT_COND_ICON;
+        else if (!strcmp(key, "code")) _pendingScalar = TGT_COND_CODE;
+      } else if (parentCtx == CTX_FORECAST) {
+        if (!strcmp(key, "forecastday")) _pendingContainer = CTX_FORECASTDAY;
+      } else if (parentCtx == CTX_DAY_ITEM) {
+        if (!strcmp(key, "date")) _pendingScalar = TGT_DAY_DATE;
+        else if (!strcmp(key, "day")) _pendingContainer = CTX_DAY;
+        else if (!strcmp(key, "astro")) {
+          if (_dayIndex == 0) _pendingContainer = CTX_ASTRO;
+        } else if (!strcmp(key, "hour")) {
+          if (_dayIndex == 0) _pendingContainer = CTX_HOUR_ARRAY;
+        }
+      } else if (parentCtx == CTX_DAY) {
+        if (!strcmp(key, "maxtemp_c")) _pendingScalar = TGT_DAY_MAXTEMP;
+        else if (!strcmp(key, "mintemp_c")) _pendingScalar = TGT_DAY_MINTEMP;
+        else if (!strcmp(key, "avgtemp_c")) _pendingScalar = TGT_DAY_AVGTEMP;
+        else if (!strcmp(key, "avghumidity")) _pendingScalar = TGT_DAY_AVGHUMIDITY;
+        else if (!strcmp(key, "maxwind_kph")) _pendingScalar = TGT_DAY_MAXWIND_KPH;
+        else if (!strcmp(key, "avgvis_km")) _pendingScalar = TGT_DAY_AVGVIS_KM;
+        else if (!strcmp(key, "totalprecip_mm")) _pendingScalar = TGT_DAY_TOTALPRECIP_MM;
+        else if (!strcmp(key, "totalsnow_cm")) _pendingScalar = TGT_DAY_TOTALSNOW_CM;
+        else if (!strcmp(key, "uv")) _pendingScalar = TGT_DAY_UV;
+        else if (!strcmp(key, "daily_chance_of_rain")) _pendingScalar = TGT_DAY_CHANCE_RAIN;
+        else if (!strcmp(key, "daily_chance_of_snow")) _pendingScalar = TGT_DAY_CHANCE_SNOW;
+        else if (!strcmp(key, "condition")) _pendingContainer = CTX_DAY_CONDITION;
+      } else if (parentCtx == CTX_DAY_CONDITION) {
+        if (!strcmp(key, "text")) _pendingScalar = TGT_COND_TEXT;
+        else if (!strcmp(key, "icon")) _pendingScalar = TGT_COND_ICON;
+        else if (!strcmp(key, "code")) _pendingScalar = TGT_COND_CODE;
+      } else if (parentCtx == CTX_ASTRO) {
+        if (!strcmp(key, "sunrise")) _pendingScalar = TGT_ASTRO_SUNRISE;
+        else if (!strcmp(key, "sunset")) _pendingScalar = TGT_ASTRO_SUNSET;
+      } else if (parentCtx == CTX_HOUR_ITEM) {
+        if (!strcmp(key, "time")) _pendingScalar = TGT_HOUR_TIME;
+        else if (!strcmp(key, "time_epoch")) _pendingScalar = TGT_HOUR_TIME_EPOCH;
+        else if (!strcmp(key, "temp_c")) _pendingScalar = TGT_HOUR_TEMP;
+        else if (!strcmp(key, "feelslike_c")) _pendingScalar = TGT_HOUR_FEELS;
+        else if (!strcmp(key, "dewpoint_c")) _pendingScalar = TGT_HOUR_DEW;
+        else if (!strcmp(key, "humidity")) _pendingScalar = TGT_HOUR_HUMIDITY;
+        else if (!strcmp(key, "pressure_mb")) _pendingScalar = TGT_HOUR_PRESSURE;
+        else if (!strcmp(key, "cloud")) _pendingScalar = TGT_HOUR_CLOUD;
+        else if (!strcmp(key, "vis_km")) _pendingScalar = TGT_HOUR_VIS_KM;
+        else if (!strcmp(key, "wind_kph")) _pendingScalar = TGT_HOUR_WIND_KPH;
+        else if (!strcmp(key, "wind_degree")) _pendingScalar = TGT_HOUR_WIND_DEG;
+        else if (!strcmp(key, "precip_mm")) _pendingScalar = TGT_HOUR_PRECIP_MM;
+        else if (!strcmp(key, "snow_cm")) _pendingScalar = TGT_HOUR_SNOW_CM;
+        else if (!strcmp(key, "uv")) _pendingScalar = TGT_HOUR_UV;
+        else if (!strcmp(key, "chance_of_rain")) _pendingScalar = TGT_HOUR_CHANCE_RAIN;
+        else if (!strcmp(key, "chance_of_snow")) _pendingScalar = TGT_HOUR_CHANCE_SNOW;
+        else if (!strcmp(key, "is_day")) _pendingScalar = TGT_HOUR_IS_DAY;
+        else if (!strcmp(key, "condition")) _pendingContainer = CTX_HOUR_CONDITION;
+      } else if (parentCtx == CTX_HOUR_CONDITION) {
+        if (!strcmp(key, "text")) _pendingScalar = TGT_COND_TEXT;
+        else if (!strcmp(key, "icon")) _pendingScalar = TGT_COND_ICON;
+        else if (!strcmp(key, "code")) _pendingScalar = TGT_COND_CODE;
+      } else if (parentCtx == CTX_ERROR) {
+        if (!strcmp(key, "code")) _pendingScalar = TGT_ERR_CODE;
+        else if (!strcmp(key, "message")) _pendingScalar = TGT_ERR_MESSAGE;
+      }
+    }
+
+    bool handleStringToken(const char* s, size_t len, bool overflow) {
+      if (_depth > 0) {
+        Frame& f = _frames[_depth - 1];
+        if (f.kind == KIND_OBJ &&
+            (f.state == FS_OBJ_FIRST_KEY_OR_END || f.state == FS_OBJ_KEY)) {
+          f.state = FS_OBJ_COLON;
+          classifyKey(f.ctx, s, len, overflow);
+          return true;
+        }
+      }
+      return handleScalar(SC_STRING, s, len, 0.0);
+    }
+
+    bool handleNumber(double v) {
+      return handleScalar(SC_NUMBER, nullptr, 0, v);
+    }
+
+    bool handleLiteral(uint8_t kind) {
+      return handleScalar(kind, nullptr, 0, 0.0);
+    }
+
+    bool handleScalar(uint8_t kind, const char* s, size_t len, double num) {
+      if (_depth == 0) return fail("WeatherAPI: unexpected scalar");
+
+      Frame& f = _frames[_depth - 1];
+      if (f.kind == KIND_OBJ) {
+        if (f.state != FS_OBJ_VALUE) return fail("WeatherAPI: unexpected value");
+        uint8_t target = _pendingScalar;
+        _pendingScalar = TGT_SKIP;
+        _pendingContainer = CTX_SKIP;
+        if (target != TGT_SKIP) applyScalar(target, kind, s, len, num);
+        f.state = FS_OBJ_COMMA_OR_END;
+        return !_failed;
+      }
+
+      if (f.state != FS_ARR_FIRST_VALUE_OR_END && f.state != FS_ARR_VALUE)
+        return fail("WeatherAPI: unexpected array value");
+
+      if (f.ctx == CTX_FORECASTDAY || f.ctx == CTX_HOUR_ARRAY)
+        return fail("WeatherAPI: некорректный элемент массива");
+
+      f.state = FS_ARR_COMMA_OR_END;
+      f.index++;
+      return true;
+    }
+
+    void applyScalar(uint8_t target, uint8_t kind, const char* s, size_t len, double num) {
+      (void)len;
+      const bool isStr = (kind == SC_STRING);
+      const bool isNum = (kind == SC_NUMBER);
+      float fval = (float)num;
+
+      switch (target) {
+        case TGT_COND_TEXT:
+          if (!isStr) break;
+          switch (_frames[_depth - 1].ctx) {
+            case CTX_CURRENT_CONDITION:
+              WxConditions[0].Description = s;
+              break;
+            case CTX_HOUR_CONDITION:
+              WxForecast[_hourIndex].Description = s;
+              break;
+            case CTX_DAY_CONDITION:
+              Daily[_dayIndex].Description = s;
+              break;
+            default:
+              break;
+          }
+          _condTextSeen = true;
+          _condAny = true;
+          break;
+
+        case TGT_COND_ICON:
+          if (!isStr) break;
+          if (strstr(s, "/night/")) _condIconMode = 2;
+          else if (strstr(s, "/day/")) _condIconMode = 1;
+          else _condIconMode = 0;
+          break;
+
+        case TGT_COND_CODE:
+          if (!isNum) break;
+          _condCode = toIntValue(num);
+          _condCodeSeen = true;
+          _condAny = true;
+          break;
+
+        case TGT_LOC_LAT:
+          if (isNum) _locLat = fval;
+          break;
+        case TGT_LOC_LON:
+          if (isNum) _locLon = fval;
+          break;
+        case TGT_LOC_TIME_EPOCH:
+          if (isNum) _locTimeEpoch = toIntValue(num);
+          break;
+        case TGT_LOC_TIME:
+          if (isStr) _locTimePseudo = WeatherApiParseDateTime(s);
+          break;
+
+        case TGT_CUR_LAST_TIME_EPOCH:
+          if (isNum) _updTimeEpoch = toIntValue(num);
+          break;
+        case TGT_CUR_LAST_TIME:
+          if (isStr) _updTimePseudo = WeatherApiParseDateTime(s);
+          break;
+        case TGT_CUR_TEMP:
+          if (isNum) {
+            WxConditions[0].Temperature = fval;
+            _curSeen |= CUR_BIT_TEMP;
+          }
+          break;
+        case TGT_CUR_FEELS:
+          if (isNum) {
+            WxConditions[0].FeelsLike = fval;
+            _curSeen |= CUR_BIT_FEELS;
+          }
+          break;
+        case TGT_CUR_DEW:
+          if (isNum) {
+            WxConditions[0].DewPoint = fval;
+            _curSeen |= CUR_BIT_DEW;
+          }
+          break;
+        case TGT_CUR_HUMIDITY:
+          if (isNum) {
+            WxConditions[0].Humidity = fval;
+            _curSeen |= CUR_BIT_HUM;
+          }
+          break;
+        case TGT_CUR_PRESSURE:
+          if (isNum) {
+            WxConditions[0].Pressure = fval;
+            _curSeen |= CUR_BIT_PRESS;
+          }
+          break;
+        case TGT_CUR_CLOUD:
+          if (isNum) {
+            WxConditions[0].Cloudcover = roundToInt(fval);
+            _curSeen |= CUR_BIT_CLOUD;
+          }
+          break;
+        case TGT_CUR_WIND_KPH:
+          if (isNum) {
+            WxConditions[0].Windspeed = fval / 3.6f;
+            _curSeen |= CUR_BIT_WIND;
+          }
+          break;
+        case TGT_CUR_WIND_DEG:
+          if (isNum) {
+            WxConditions[0].Winddir = fval;
+            _curSeen |= CUR_BIT_WIND_DEG;
+          }
+          break;
+        case TGT_CUR_VIS_KM:
+          if (isNum) {
+            WxConditions[0].Visibility = roundToInt(fval * 1000.0f);
+            _curSeen |= CUR_BIT_VIS;
+          }
+          break;
+        case TGT_CUR_UV:
+          if (isNum) {
+            WxConditions[0].UVI = fval;
+            _curSeen |= CUR_BIT_UV;
+          }
+          break;
+        case TGT_CUR_PRECIP_MM:
+          if (isNum) {
+            WxConditions[0].Rainfall = fval;
+            WxConditions[0].Precipitation = fval;
+            _curSeen |= CUR_BIT_PRECIP;
+          }
+          break;
+        case TGT_CUR_CHANCE_RAIN:
+          if (isNum) _curCr = toIntValue(num);
+          break;
+        case TGT_CUR_CHANCE_SNOW:
+          if (isNum) _curCs = toIntValue(num);
+          break;
+        case TGT_CUR_IS_DAY:
+          if (isNum) _curIsDay = (toIntValue(num) != 0);
+          break;
+
+        case TGT_DAY_DATE:
+          if (isStr) {
+            if (_dayIndex == 0) copyField(_day0Date, sizeof(_day0Date), s);
+            int dt = WeatherApiParseDateNoon(s);
+            if (dt > 0) {
+              Daily[_dayIndex].Dt = dt;
+              _dayDateOk = true;
+            }
+          }
+          break;
+        case TGT_DAY_MAXTEMP:
+          if (isNum) {
+            Daily[_dayIndex].High = fval;
+            _daySeen |= DAY_BIT_MAXTEMP;
+          }
+          break;
+        case TGT_DAY_MINTEMP:
+          if (isNum) {
+            Daily[_dayIndex].Low = fval;
+            _daySeen |= DAY_BIT_MINTEMP;
+          }
+          break;
+        case TGT_DAY_AVGTEMP:
+          if (isNum) Daily[_dayIndex].Temperature = fval;
+          break;
+        case TGT_DAY_AVGHUMIDITY:
+          if (isNum) Daily[_dayIndex].Humidity = fval;
+          break;
+        case TGT_DAY_MAXWIND_KPH:
+          if (isNum) Daily[_dayIndex].Windspeed = fval / 3.6f;
+          break;
+        case TGT_DAY_AVGVIS_KM:
+          if (isNum) Daily[_dayIndex].Visibility = roundToInt(fval * 1000.0f);
+          break;
+        case TGT_DAY_TOTALPRECIP_MM:
+          if (isNum) {
+            Daily[_dayIndex].Precipitation = fval;
+            Daily[_dayIndex].Rainfall = fval;
+          }
+          break;
+        case TGT_DAY_TOTALSNOW_CM:
+          if (isNum) Daily[_dayIndex].Snowfall = fval * 10.0f;
+          break;
+        case TGT_DAY_UV:
+          if (isNum) Daily[_dayIndex].UVI = fval;
+          break;
+        case TGT_DAY_CHANCE_RAIN:
+          if (isNum) _dayCr = toIntValue(num);
+          break;
+        case TGT_DAY_CHANCE_SNOW:
+          if (isNum) _dayCs = toIntValue(num);
+          break;
+
+        case TGT_ASTRO_SUNRISE:
+          if (isStr) copyField(_sunrise, sizeof(_sunrise), s);
+          break;
+        case TGT_ASTRO_SUNSET:
+          if (isStr) copyField(_sunset, sizeof(_sunset), s);
+          break;
+
+        case TGT_HOUR_TIME:
+          if (isStr) {
+            int dt = WeatherApiParseDateTime(s);
+            if (dt > 0) {
+              WxForecast[_hourIndex].Dt = dt;
+              _hourTimeOk = true;
+              _hourTimeMask |= (1u << _hourIndex);
+            }
+          }
+          break;
+        case TGT_HOUR_TIME_EPOCH:
+          if (isNum) {
+            int ep = toIntValue(num);
+            if (ep > 0) {
+              if (WxForecast[_hourIndex].Dt <= 0) WxForecast[_hourIndex].Dt = ep;
+              _hourTimeOk = true;
+            }
+          }
+          break;
+        case TGT_HOUR_TEMP:
+          if (isNum) {
+            WxForecast[_hourIndex].Temperature = fval;
+            _hourSeen |= HOUR_BIT_TEMP;
+          }
+          break;
+        case TGT_HOUR_FEELS:
+          if (isNum) {
+            WxForecast[_hourIndex].FeelsLike = fval;
+            _hourSeen |= HOUR_BIT_FEELS;
+          }
+          break;
+        case TGT_HOUR_DEW:
+          if (isNum) WxForecast[_hourIndex].DewPoint = fval;
+          break;
+        case TGT_HOUR_HUMIDITY:
+          if (isNum) WxForecast[_hourIndex].Humidity = fval;
+          break;
+        case TGT_HOUR_PRESSURE:
+          if (isNum) WxForecast[_hourIndex].Pressure = fval;
+          break;
+        case TGT_HOUR_CLOUD:
+          if (isNum) WxForecast[_hourIndex].Cloudcover = roundToInt(fval);
+          break;
+        case TGT_HOUR_VIS_KM:
+          if (isNum) WxForecast[_hourIndex].Visibility = roundToInt(fval * 1000.0f);
+          break;
+        case TGT_HOUR_WIND_KPH:
+          if (isNum) WxForecast[_hourIndex].Windspeed = fval / 3.6f;
+          break;
+        case TGT_HOUR_WIND_DEG:
+          if (isNum) WxForecast[_hourIndex].Winddir = fval;
+          break;
+        case TGT_HOUR_PRECIP_MM:
+          if (isNum) {
+            WxForecast[_hourIndex].Precipitation = fval;
+            WxForecast[_hourIndex].Rainfall = fval;
+          }
+          break;
+        case TGT_HOUR_SNOW_CM:
+          if (isNum) WxForecast[_hourIndex].Snowfall = fval * 10.0f;
+          break;
+        case TGT_HOUR_UV:
+          if (isNum) WxForecast[_hourIndex].UVI = fval;
+          break;
+        case TGT_HOUR_CHANCE_RAIN:
+          if (isNum) _hourCr = toIntValue(num);
+          break;
+        case TGT_HOUR_CHANCE_SNOW:
+          if (isNum) _hourCs = toIntValue(num);
+          break;
+        case TGT_HOUR_IS_DAY:
+          if (isNum) _hourIsDay = (toIntValue(num) != 0);
+          break;
+
+        case TGT_ERR_CODE:
+          if (isNum) _apiCode = toIntValue(num);
+          break;
+        case TGT_ERR_MESSAGE:
+          if (isStr) copyField(_apiMsg, sizeof(_apiMsg), s);
+          break;
+
+        default:
+          break;
+      }
+    }
+};
+
+class WeatherApiDecodeSink : public Stream {
+   public:
+    explicit WeatherApiDecodeSink(WeatherApiStreamDecoder& decoder) : _decoder(decoder) {}
+
+    int available() override { return 0; }
+    int read() override { return -1; }
+    int peek() override { return -1; }
+    void flush() override {}
+
+    size_t write(uint8_t b) override { return write(&b, 1); }
+    size_t write(const uint8_t* data, size_t size) override {
+      if (_failed || _decoder.failed()) {
+        _failed = true;
+        return 0;
+      }
+      if (!_decoder.feed(data, size)) {
+        _failed = true;
+        return 0;
+      }
+      return size;
+    }
+
+    bool failed() const { return _failed; }
+
+   private:
+    WeatherApiStreamDecoder& _decoder;
+    bool _failed = false;
+};
 
 bool ReceiveWeatherApiWeather(WiFiClient& client, bool print, int16_t& errCode, String& errStr) {
     errCode = 0;
@@ -3362,7 +4044,7 @@ bool ReceiveWeatherApiWeather(WiFiClient& client, bool print, int16_t& errCode, 
     static const char userAgent[] = NETWORK_NAME " https://github.com/TonTon-Macout/GLUONiCA-WS";
     http.setUserAgent(userAgent);
     http.addHeader("Accept", "application/json");
-    http.setConnectTimeout(10000);
+    http.setConnectTimeout(15000);
     http.setTimeout(20000);
 
     if (print) {
@@ -3385,28 +4067,23 @@ bool ReceiveWeatherApiWeather(WiFiClient& client, bool print, int16_t& errCode, 
     }
 
     if (httpCode != HTTP_CODE_OK) {
-        size_t payloadSize = 0;
-        bool readOk = allocateWeatherPayload(WEATHER_ERROR_PAYLOAD_CAPACITY) &&
-                      receiveHttpPayload(http, weather_payload,
-                                         WEATHER_ERROR_PAYLOAD_CAPACITY, payloadSize);
+        errCode = (int16_t)httpCode;
+        errStr = "";
+        WeatherApiStreamDecoder errDecoder(print, errCode, errStr);
+        WeatherApiDecodeSink errSink(errDecoder);
+        int streamed = http.writeToStream(&errSink);
+        http.end();
+        client.stop();
+        if (streamed > 0 && !errSink.failed() && !errDecoder.failed()) {
+            errDecoder.finish();
+        }
         String httpErr = http.errorToString(httpCode);
         DEBUG(SIMBOL_ERR, "[WEATHERAPI] HTTP error code=", httpCode, "");
         DEBUG(SIMBOL_ERR, "[WEATHERAPI] HTTP error text: ", httpErr);
         DEBUG(SIMBOL_ERR, "[WEATHERAPI] WiFi status: ", WiFi.status());
         DEBUG(SIMBOL_ERR, "[WEATHERAPI] RSSI: ", String(WiFi.RSSI()));
-        errCode = (int16_t)httpCode;
-        errStr = "";
-        if (readOk) {
-            JsonDocument errDoc;
-            errDoc.reserve(32);
-            DeserializationError e = deserializeJson(errDoc, weather_payload, payloadSize);
-            if (!e) {
-                WeatherApiHandleError(errDoc["error"], errCode, errStr);
-            } else {
-                DEBUG(SIMBOL_ERR, "[WEATHERAPI] Error payload parse failed: ", e.c_str());
-            }
-        }
-        if (!errStr.length()) {
+        if (!errDecoder.hasApiError()) {
+            errCode = (int16_t)httpCode;
             errStr = "WeatherAPI HTTP ";
             errStr += httpCode;
             if (httpErr.length()) {
@@ -3414,51 +4091,2057 @@ bool ReceiveWeatherApiWeather(WiFiClient& client, bool print, int16_t& errCode, 
                 errStr += httpErr;
             }
         }
-        http.end();
-        client.stop();
-        releaseWeatherPayload();
+        if (errStr.length()) DEBUG(SIMBOL_ERR, "[WEATHERAPI] ", errStr);
         return false;
     }
 
-    if (!allocateWeatherPayload(WEATHER_PAYLOAD_CAPACITY)) {
-        errCode = -1;
-        errStr = "WeatherAPI: нет памяти под ответ";
-        DEBUG(SIMBOL_ERR, "[WEATHERAPI] Payload buffer allocation failed");
-        http.end();
-        client.stop();
-        return false;
-    }
-
-    // Успешный ответ фильтруем по мере чтения: полный 7-дневный ответ
-    // (~120 КБ) не помещается в буфер и в 16-битные смещения GSON.
-    WeatherApiFilterStream sink(weather_payload, WEATHER_PAYLOAD_CAPACITY);
+    // Тело ответа разбирается по мере чтения напрямую в глобальные структуры:
+    // без weather_payload, без GSON DOM и без копии всего ответа в куче.
+    WeatherApiStreamDecoder decoder(print, errCode, errStr);
+    WeatherApiDecodeSink sink(decoder);
     int bodyTotal = http.writeToStream(&sink);
-    size_t payloadSize = sink.length();
-    bool filterOk = sink.ok();
-    if (bodyTotal <= 0 || !filterOk) {
-        const char* filterErr = sink.errorText();
-        errCode = -1;
-        errStr = "WeatherAPI: ";
-        errStr += (filterErr[0] ? filterErr : "ответ не прочитан");
-        DEBUG(SIMBOL_ERR, "[WEATHERAPI] Stream filter failed: ", errStr);
+
+    // Закрываем HTTPS/TLS до финализации и любых String/Debug.
+    http.end();
+    client.stop();
+    String streamErr = (bodyTotal <= 0) ? http.errorToString(bodyTotal) : String("");
+
+    if (bodyTotal <= 0 || sink.failed() || decoder.failed()) {
+        if (!errStr.length()) {
+            errCode = (bodyTotal < 0) ? (int16_t)bodyTotal : -1;
+            errStr = "WeatherAPI: ";
+            if (streamErr.length()) errStr += streamErr;
+            else if (decoder.errorText()) errStr += decoder.errorText();
+            else errStr += "ответ не прочитан";
+        }
+        DEBUG(SIMBOL_ERR, "[WEATHERAPI] Stream decode failed: ", errStr);
         DEBUG(SIMBOL_ERR, "[WEATHERAPI] HTTP body total: ", bodyTotal, " bytes");
-        http.end();
-        client.stop();
-        releaseWeatherPayload();
         return false;
     }
-    sink.terminate();
 
     printHeap("[WEATHERAPI] ответ получен");
-    if (print) DEBUG(SIMBOL_INFO, "[WEATHERAPI] Payload size: ", payloadSize, " bytes");
+    if (print) DEBUG(SIMBOL_INFO, "[WEATHERAPI] Payload size: ", decoder.bytesReceived(), " bytes");
 
-    // Закрываем HTTPS/TLS до разбора JSON.
+    bool ok = decoder.finish();
+    if (!ok) DEBUG(SIMBOL_ERR, "[WEATHERAPI] Decode failed: ", errStr);
+    return ok;
+}
+
+
+// -----------------------------------------------------------------------------------------
+// Потоковый приём gzip-ответа (Content-Encoding: gzip).
+// Visual Crossing отдаёт gzip даже для анонимных запросов, поэтому декодируем
+// сжатый поток по мере чтения через ROM-функции miniz (tinfl_decompress).
+class GzipStreamSink : public Stream {
+   public:
+    explicit GzipStreamSink(Stream& out) : _out(out) {
+      _decomp = (tinfl_decompressor*)malloc(sizeof(tinfl_decompressor));
+      _dict = (uint8_t*)malloc(TINFL_LZ_DICT_SIZE);
+      if (!_decomp || !_dict) {
+        setError("Visual Crossing: недостаточно памяти для gzip");
+        return;
+      }
+      tinfl_init(_decomp);
+      _state = ST_FIXED;
+      _hdrCrc = MZ_CRC32_INIT;
+      _crc = MZ_CRC32_INIT;
+    }
+    ~GzipStreamSink() { release(); }
+
+    GzipStreamSink(const GzipStreamSink&) = delete;
+    GzipStreamSink& operator=(const GzipStreamSink&) = delete;
+
+    int available() override { return 0; }
+    int read() override { return -1; }
+    int peek() override { return -1; }
+    void flush() override {}
+
+    size_t write(uint8_t b) override { return write(&b, 1); }
+
+    size_t write(const uint8_t* data, size_t size) override {
+      if (_failed) return 0;
+      if (!size) return 0;
+      if (!data) {
+        setError("gzip: пустые входные данные");
+        return 0;
+      }
+      size_t off = 0;
+      while (off < size && !_failed) {
+        uint8_t b = data[off];
+        switch (_state) {
+          case ST_FIXED:
+            _hdr[_hdrLen++] = b;
+            _hdrCrc = (uint32_t)mz_crc32(_hdrCrc, &b, 1);
+            if (_hdrLen == sizeof(_hdr)) finishFixedHeader();
+            off++;
+            break;
+          case ST_XLEN_LO:
+            _xlenLo = b;
+            _hdrCrc = (uint32_t)mz_crc32(_hdrCrc, &b, 1);
+            _state = ST_XLEN_HI;
+            off++;
+            break;
+          case ST_XLEN_HI:
+            _extraLeft = (uint16_t)(_xlenLo | ((uint16_t)b << 8));
+            _hdrCrc = (uint32_t)mz_crc32(_hdrCrc, &b, 1);
+            off++;
+            if (_extraLeft) _state = ST_EXTRA;
+            else nextAfterExtra();
+            break;
+          case ST_EXTRA: {
+            size_t take = size - off;
+            if (take > _extraLeft) take = _extraLeft;
+            _hdrCrc = (uint32_t)mz_crc32(_hdrCrc, data + off, take);
+            off += take;
+            _extraLeft -= (uint16_t)take;
+            if (!_extraLeft) nextAfterExtra();
+            break;
+          }
+          case ST_NAME:
+          case ST_COMMENT:
+            _hdrCrc = (uint32_t)mz_crc32(_hdrCrc, &b, 1);
+            off++;
+            if (b == 0) {
+              if (_state == ST_NAME) nextAfterName();
+              else nextAfterComment();
+            }
+            break;
+          case ST_HCRC_LO:
+            _hcrcLo = b;
+            _state = ST_HCRC_HI;
+            off++;
+            break;
+          case ST_HCRC_HI: {
+            uint16_t got = (uint16_t)(_hcrcLo | ((uint16_t)b << 8));
+            if (got != (uint16_t)(_hdrCrc & 0xFFFFu)) {
+              setError("gzip: неверная контрольная сумма заголовка");
+              return 0;
+            }
+            _state = ST_BODY;
+            off++;
+            break;
+          }
+          case ST_BODY:
+            processBody(data, off, size);
+            break;
+          case ST_TRAILER:
+            _trailer[_trailerLen++] = b;
+            off++;
+            if (_trailerLen == sizeof(_trailer)) finishTrailer();
+            break;
+          case ST_DONE:
+            setError("gzip: лишние данные после конца потока");
+            return 0;
+          default:
+            return 0;
+        }
+      }
+      return _failed ? 0 : size;
+    }
+
+    bool finish() {
+      if (!_failed && _state != ST_DONE) {
+        if (_state == ST_TRAILER) setError("gzip: обрыв трейлера");
+        else if (_state == ST_BODY) setError("gzip: обрыв сжатого потока");
+        else setError("gzip: неполный заголовок");
+      }
+      return !_failed && _state == ST_DONE;
+    }
+
+    bool failed() const { return _failed; }
+    const char* errorText() const { return _errorMsg; }
+
+   private:
+    enum : uint8_t {
+      ST_FIXED = 0,
+      ST_XLEN_LO,
+      ST_XLEN_HI,
+      ST_EXTRA,
+      ST_NAME,
+      ST_COMMENT,
+      ST_HCRC_LO,
+      ST_HCRC_HI,
+      ST_BODY,
+      ST_TRAILER,
+      ST_DONE,
+      ST_FAILED
+    };
+
+    void release() {
+      if (_decomp) {
+        free(_decomp);
+        _decomp = nullptr;
+      }
+      if (_dict) {
+        free(_dict);
+        _dict = nullptr;
+      }
+    }
+
+    void setError(const char* msg) {
+      if (!_failed) {
+        _failed = true;
+        _errorMsg = msg;
+      }
+      _state = ST_FAILED;
+    }
+
+    void nextAfterExtra() {
+      if (_flags & 0x08) _state = ST_NAME;
+      else nextAfterName();
+    }
+    void nextAfterName() {
+      if (_flags & 0x10) _state = ST_COMMENT;
+      else nextAfterComment();
+    }
+    void nextAfterComment() {
+      if (_flags & 0x02) _state = ST_HCRC_LO;
+      else _state = ST_BODY;
+    }
+
+    void finishFixedHeader() {
+      if (_hdr[0] != 0x1F || _hdr[1] != 0x8B) {
+        setError("gzip: неверная сигнатура");
+        return;
+      }
+      if (_hdr[2] != 0x08) {
+        setError("gzip: неподдерживаемый метод сжатия");
+        return;
+      }
+      if (_hdr[3] & 0xE0) {
+        setError("gzip: зарезервированные флаги");
+        return;
+      }
+      _flags = _hdr[3];
+      if (_flags & 0x04) _state = ST_XLEN_LO;
+      else if (_flags & 0x08) _state = ST_NAME;
+      else if (_flags & 0x10) _state = ST_COMMENT;
+      else if (_flags & 0x02) _state = ST_HCRC_LO;
+      else _state = ST_BODY;
+    }
+
+    void processBody(const uint8_t* data, size_t& off, size_t size) {
+      while (off < size && _state == ST_BODY && !_failed) {
+        size_t availIn = size - off;
+        size_t outBytes = TINFL_LZ_DICT_SIZE - _dictOfs;
+        tinfl_status st = tinfl_decompress(_decomp, data + off, &availIn, _dict,
+                                           _dict + _dictOfs, &outBytes,
+                                           TINFL_FLAG_HAS_MORE_INPUT);
+        off += availIn;
+        if (outBytes > 0) {
+          uint8_t* outPtr = _dict + _dictOfs;
+          _crc = (uint32_t)mz_crc32(_crc, outPtr, outBytes);
+          _totalOut += (uint32_t)outBytes;
+          if (_out.write(outPtr, outBytes) != outBytes) {
+            setError("Visual Crossing: ошибка приёма данных");
+            return;
+          }
+          _dictOfs = (_dictOfs + outBytes) & (TINFL_LZ_DICT_SIZE - 1);
+        }
+        if (st < 0) {
+          setError("gzip: ошибка распаковки");
+          return;
+        }
+        if (st == TINFL_STATUS_DONE) {
+          _state = ST_TRAILER;
+          _trailerLen = 0;
+          return;
+        }
+        if (st == TINFL_STATUS_NEEDS_MORE_INPUT) return;
+        if (availIn == 0 && outBytes == 0) {
+          setError("gzip: нет прогресса распаковки");
+          return;
+        }
+      }
+    }
+
+    void finishTrailer() {
+      uint32_t crc = (uint32_t)_trailer[0] | ((uint32_t)_trailer[1] << 8) |
+                     ((uint32_t)_trailer[2] << 16) | ((uint32_t)_trailer[3] << 24);
+      uint32_t isize = (uint32_t)_trailer[4] | ((uint32_t)_trailer[5] << 8) |
+                       ((uint32_t)_trailer[6] << 16) | ((uint32_t)_trailer[7] << 24);
+      if (crc != _crc) {
+        setError("gzip: ошибка CRC");
+        return;
+      }
+      if (isize != _totalOut) {
+        setError("gzip: неверный размер данных");
+        return;
+      }
+      _state = ST_DONE;
+    }
+
+    Stream& _out;
+    tinfl_decompressor* _decomp = nullptr;
+    uint8_t* _dict = nullptr;
+    uint8_t _state = ST_FAILED;
+    bool _failed = false;
+    const char* _errorMsg = nullptr;
+
+    uint8_t _hdr[10];
+    uint8_t _hdrLen = 0;
+    uint32_t _hdrCrc = 0;
+    uint8_t _flags = 0;
+    uint8_t _xlenLo = 0;
+    uint16_t _extraLeft = 0;
+    uint8_t _hcrcLo = 0;
+
+    uint32_t _dictOfs = 0;
+    uint32_t _crc = 0;
+    uint32_t _totalOut = 0;
+    uint8_t _trailer[8];
+    uint8_t _trailerLen = 0;
+};
+
+// -----------------------------------------------------------------------------------------
+// Visual Crossing: общие вспомогательные функции.
+static int VisualCrossingParseTimeOfDay(const char* s) {
+  if (!s || !s[0]) return -1;
+  int hh = 0, mm = 0, ss = 0;
+  int n = sscanf(s, "%d:%d:%d", &hh, &mm, &ss);
+  if (n < 2) return -1;
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59) return -1;
+  return hh * 3600 + mm * 60 + ss;
+}
+
+static int VisualCrossingCombineDateAndTime(const char* dateYmd, int secOfDay) {
+  if (!dateYmd || !dateYmd[0] || secOfDay < 0 || secOfDay > 86399) return 0;
+  int y = 0, mo = 0, d = 0;
+  if (sscanf(dateYmd, "%d-%d-%d", &y, &mo, &d) != 3) return 0;
+  return WeatherApiDateToEpoch(y, mo, d, secOfDay / 3600, (secOfDay / 60) % 60, secOfDay % 60);
+}
+
+static int VisualCrossingPseudoHour(int pseudoEpoch) {
+  if (pseudoEpoch <= 0) return -1;
+  time_t t = pseudoEpoch;
+  struct tm tmv;
+  gmtime_r(&t, &tmv);
+  return tmv.tm_hour;
+}
+
+static int VisualCrossingParseHmsOnPseudoDate(int pseudoEpoch, const char* hms) {
+  int sec = VisualCrossingParseTimeOfDay(hms);
+  if (sec < 0 || pseudoEpoch <= 0) return 0;
+  time_t t = pseudoEpoch;
+  struct tm tmv;
+  gmtime_r(&t, &tmv);
+  return WeatherApiDateToEpoch(tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+                               sec / 3600, (sec / 60) % 60, sec % 60);
+}
+
+static int VisualCrossingParseHmsOnDateStr(const char* dateYmd, const char* hms) {
+  int sec = VisualCrossingParseTimeOfDay(hms);
+  if (sec < 0) return 0;
+  return VisualCrossingCombineDateAndTime(dateYmd, sec);
+}
+
+static float VisualCrossingPercentToRatio(float v) {
+  if (v <= 0.0f) return 0.0f;
+  if (v >= 100.0f) return 1.0f;
+  return v / 100.0f;
+}
+
+static void VisualCrossingLowerCopy(char* dst, size_t cap, const char* src) {
+  if (!dst || !cap) return;
+  size_t i = 0;
+  if (src) {
+    while (i + 1 < cap && src[i]) {
+      dst[i] = (char)tolower((unsigned char)src[i]);
+      i++;
+    }
+  }
+  dst[i] = '\0';
+}
+
+static uint8_t VisualCrossingIconBase(const char* rawIcon, const char* text) {
+  char lower[32];
+  VisualCrossingLowerCopy(lower, sizeof(lower), rawIcon);
+  int base = 0;
+  if (lower[0]) {
+    if (strstr(lower, "thunder")) base = 11;
+    else if (strstr(lower, "sleet") || strstr(lower, "snow") ||
+             strstr(lower, "ice") || strstr(lower, "freez"))
+      base = 13;
+    else if (strstr(lower, "shower")) base = 9;
+    else if (strstr(lower, "rain") || strstr(lower, "drizzle")) base = 10;
+    else if (strstr(lower, "fog") || strstr(lower, "mist") || strstr(lower, "haze")) base = 50;
+    else if (strstr(lower, "partly")) base = 2;
+    else if (strstr(lower, "clear") || strstr(lower, "sunny")) base = 1;
+    else if (strstr(lower, "cloud") || strstr(lower, "overcast")) base = 4;
+  }
+  if (!base) base = WeatherApiTextToBase(text);
+  if (!base) base = 4;
+  return (uint8_t)base;
+}
+
+// 0 — без суффикса, 1 — дневной вариант, 2 — ночной вариант.
+static uint8_t VisualCrossingIconVariant(const char* rawIcon) {
+  if (!rawIcon || !rawIcon[0]) return 0;
+  char lower[32];
+  VisualCrossingLowerCopy(lower, sizeof(lower), rawIcon);
+  if (strstr(lower, "night")) return 2;
+  if (strstr(lower, "day")) return 1;
+  return 0;
+}
+
+static void VisualCrossingParseIconKind(const char* rawIcon, const char* text, uint8_t& base, uint8_t& variant) {
+  base = VisualCrossingIconBase(rawIcon, text);
+  variant = VisualCrossingIconVariant(rawIcon);
+}
+
+static void VisualCrossingBuildIcon(uint8_t base, uint8_t variant, int localHour, bool forceDay, char out[4]) {
+  bool day;
+  if (forceDay) day = true;
+  else if (variant == 1) day = true;
+  else if (variant == 2) day = false;
+  else if (localHour >= 0 && localHour <= 23) day = (localHour >= 6 && localHour < 18);
+  else day = true;
+  unsigned b = (base > 99) ? 99u : (unsigned)base;
+  if (b == 50) {
+    out[0] = '5';
+    out[1] = '0';
+  } else if (b >= 10) {
+    out[0] = (char)('0' + (b / 10));
+    out[1] = (char)('0' + (b % 10));
+  } else {
+    out[0] = '0';
+    out[1] = (char)('0' + b);
+  }
+  out[2] = day ? 'd' : 'n';
+  out[3] = '\0';
+}
+
+
+// -----------------------------------------------------------------------------------------
+// Потоковый JSON-декодер Visual Crossing Timeline Weather API.
+// Ответ разбирается по мере чтения в WxConditions/WxForecast/Daily без DOM/GSON.
+class VisualCrossingStreamDecoder {
+   public:
+    VisualCrossingStreamDecoder(bool print, int16_t& errCode, String& errStr)
+        : _print(print), _errCode(errCode), _errStr(errStr) {
+      memset(_frames, 0, sizeof(_frames));
+      _locLat = settings.latitude;
+      _locLon = settings.longitude;
+      _day0Date[0] = '\0';
+      _day0Sunrise[0] = '\0';
+      _day0Sunset[0] = '\0';
+      _tzName[0] = '\0';
+      _curSunrise[0] = '\0';
+      _curSunset[0] = '\0';
+      _curIconRaw[0] = '\0';
+      _dayIconRaw[0] = '\0';
+      _hourIconRaw[0] = '\0';
+      _tokBuf[0] = '\0';
+    }
+
+    bool feed(const uint8_t* data, size_t len) {
+      if (_failed) return false;
+      if (!len) return true;
+      if (!data) return fail("Visual Crossing: null input");
+      for (size_t i = 0; i < len; i++) {
+        _bytes++;
+        if (!feedByte((char)data[i])) return false;
+      }
+      return true;
+    }
+
+    bool finish() {
+      if (_finished) return _result;
+      _finished = true;
+
+      if (!_failed) {
+        if (_mode == MODE_STRING) fail("Visual Crossing: обрыв строки JSON");
+        else if (_mode == MODE_LITERAL) fail("Visual Crossing: обрыв литерала JSON");
+        else if (_mode == MODE_NUMBER || _numState != NUM_NONE) fail("Visual Crossing: обрыв числа JSON");
+        else if (!_rootCompleted || _depth != 0) fail("Visual Crossing: некорректный JSON");
+        else if (!_rootIsObject) fail("Visual Crossing: ответ не JSON-объект");
+      }
+
+      if (!_failed) {
+        if (!_sawCurrent || !_currentDone)
+          fail("Visual Crossing: отсутствует currentConditions");
+        else if (!_sawDays || _d_count == 0)
+          fail("Visual Crossing: отсутствует прогноз days");
+        else if (!_sawHourArray || _hoursTotal == 0 || _h_count == 0)
+          fail("Visual Crossing: отсутствует почасовой прогноз");
+      }
+
+      if (_failed) {
+        _result = false;
+        if (_print) DEBUG(SIMBOL_ERR, "[VISUALCROSSING] JSON decode failed: ",
+                          _errorMsg ? _errorMsg : "unknown");
+        return false;
+      }
+
+      int tzOffset = settings.timeZone * 3600;
+      if (_tzOffsetSeen && _tzOffsetHours >= -14.0f && _tzOffsetHours <= 14.0f) {
+        float v = _tzOffsetHours * 3600.0f;
+        tzOffset = (int)(v >= 0 ? v + 0.5f : v - 0.5f);
+      }
+      float lat = (_locLatSeen && _locLat >= -90.0f && _locLat <= 90.0f) ? _locLat : settings.latitude;
+      float lon = (_locLonSeen && _locLon >= -180.0f && _locLon <= 180.0f) ? _locLon : settings.longitude;
+
+      int curDt = 0;
+      if (_curEpoch > 0) curDt = _curEpoch + tzOffset;
+      else if (_curTimeOfDay >= 0) curDt = VisualCrossingCombineDateAndTime(_day0Date, _curTimeOfDay);
+      if (!isPlausibleWeatherUnix(curDt)) {
+        fail("Visual Crossing: отсутствует время currentConditions");
+        return false;
+      }
+      Forecast_record_type& cur = WxConditions[0];
+      cur.Timezone = tzOffset;
+      cur.lat = lat;
+      cur.lon = lon;
+      cur.Dt = curDt;
+      int curLocalHour = VisualCrossingPseudoHour(curDt);
+      char icon[4];
+      VisualCrossingBuildIcon(_curBase, _curVariant, curLocalHour, false, icon);
+      cur.Icon = icon;
+      cur.IsDay = (icon[2] == 'd');
+
+      cur.Sunrise = _curSunrise[0] ? VisualCrossingParseHmsOnPseudoDate(curDt, _curSunrise) : 0;
+      if (!cur.Sunrise && _day0Sunrise[0]) cur.Sunrise = VisualCrossingParseHmsOnDateStr(_day0Date, _day0Sunrise);
+      cur.Sunset = _curSunset[0] ? VisualCrossingParseHmsOnPseudoDate(curDt, _curSunset) : 0;
+      if (!cur.Sunset && _day0Sunset[0]) cur.Sunset = VisualCrossingParseHmsOnDateStr(_day0Date, _day0Sunset);
+
+      for (int i = 0; i < _h_count; i++) {
+        Forecast_record_type& rec = WxForecast[i];
+        rec.Timezone = tzOffset;
+        rec.lat = lat;
+        rec.lon = lon;
+        int dt = 0;
+        if (_hourEpochArr[i] > 0) dt = _hourEpochArr[i] + tzOffset;
+        else if (_hourTimeSec[i] >= 0) dt = VisualCrossingCombineDateAndTime(_day0Date, _hourTimeSec[i]);
+        if (dt <= 0) {
+          fail("Visual Crossing: отсутствует время почасового прогноза");
+          return false;
+        }
+        rec.Dt = dt;
+        int hour = (_hourTimeSec[i] >= 0) ? (_hourTimeSec[i] / 3600) : VisualCrossingPseudoHour(dt);
+        VisualCrossingBuildIcon(_hourBase[i], _hourVariant[i], hour, false, icon);
+        rec.Icon = icon;
+        rec.IsDay = (icon[2] == 'd');
+      }
+      for (int i = _h_count; i < max_readings; i++) SevenTimerClearRecord(WxForecast[i]);
+
+      for (int i = 0; i < _d_count; i++) {
+        Forecast_record_type& rec = Daily[i];
+        rec.Timezone = tzOffset;
+        rec.lat = lat;
+        rec.lon = lon;
+      }
+      for (int i = _d_count; i < max_dayly_readings; i++) SevenTimerClearRecord(Daily[i]);
+
+      float pressure_trend = 0.0f;
+      if (_h_count >= 3 && WxForecast[2].Dt != 0) {
+        pressure_trend = WxForecast[0].Pressure - WxForecast[2].Pressure;
+      } else if (_h_count >= 2 && WxForecast[1].Dt != 0) {
+        pressure_trend = WxForecast[0].Pressure - WxForecast[1].Pressure;
+      }
+      pressure_trend = ((int)(pressure_trend * 10)) / 10.0f;
+      cur.Trend = "=";
+      if (pressure_trend > 0) cur.Trend = "+";
+      if (pressure_trend < 0) cur.Trend = "-";
+      if (pressure_trend == 0) cur.Trend = "0";
+
+      if (_print) {
+        DEBUG(SIMBOL_INFO, "[VISUALCROSSING] Timezone: ", String(cur.Timezone));
+        DEBUG(SIMBOL_INFO, "[VISUALCROSSING] Dt: ", ConvertUnixTime(cur.Dt));
+        DEBUG(SIMBOL_INFO, "[VISUALCROSSING] Temp: ", cur.Temperature, "°C");
+        DEBUG(SIMBOL_INFO, "[VISUALCROSSING] Icon: ", cur.Icon);
+        DEBUG(SIMBOL_INFO, "[VISUALCROSSING] Hourly: ", String(_h_count));
+        DEBUG(SIMBOL_INFO, "[VISUALCROSSING] Daily: ", String(_d_count));
+        DEBUG(SIMBOL_INFO, "[VISUALCROSSING] TimezoneName: ", _tzName);
+        DEBUG(SIMBOL_WAR, "[VISUALCROSSING][Decode] Done");
+      }
+      _result = true;
+      return true;
+    }
+
+    bool failed() const { return _failed; }
+    const char* errorText() const { return _errorMsg; }
+    size_t bytesReceived() const { return _bytes; }
+
+   private:
+    static const uint8_t VC_MAX_DEPTH = 16;
+    static const uint8_t TOKEN_CAP = 128;
+    static const int VC_HOUR_CAP = 24;
+    static const int VC_DAY_CAP = 7;
+
+    enum : uint8_t {
+      CTX_ROOT = 0,
+      CTX_CURRENT,
+      CTX_DAYS,
+      CTX_DAY_ITEM,
+      CTX_DAY_HOURS,
+      CTX_HOUR_ITEM,
+      CTX_SKIP
+    };
+
+    enum : uint8_t {
+      TGT_SKIP = 0,
+      TGT_ROOT_LAT,
+      TGT_ROOT_LON,
+      TGT_ROOT_TIMEZONE,
+      TGT_ROOT_TZOFFSET,
+
+      TGT_CUR_DATETIME,
+      TGT_CUR_EPOCH,
+      TGT_CUR_TEMP,
+      TGT_CUR_FEELS,
+      TGT_CUR_DEW,
+      TGT_CUR_HUMIDITY,
+      TGT_CUR_PRECIP,
+      TGT_CUR_PRECIPPROB,
+      TGT_CUR_SNOW,
+      TGT_CUR_WINDSPEED,
+      TGT_CUR_WINDDIR,
+      TGT_CUR_PRESSURE,
+      TGT_CUR_VISIBILITY,
+      TGT_CUR_CLOUDCOVER,
+      TGT_CUR_UVINDEX,
+      TGT_CUR_CONDITIONS,
+      TGT_CUR_ICON,
+      TGT_CUR_SUNRISE,
+      TGT_CUR_SUNSET,
+
+      TGT_DAY_DATETIME,
+      TGT_DAY_MAXTEMP,
+      TGT_DAY_MINTEMP,
+      TGT_DAY_TEMP,
+      TGT_DAY_HUMIDITY,
+      TGT_DAY_WINDSPEED,
+      TGT_DAY_WINDDIR,
+      TGT_DAY_PRESSURE,
+      TGT_DAY_VISIBILITY,
+      TGT_DAY_PRECIP,
+      TGT_DAY_PRECIPPROB,
+      TGT_DAY_SNOW,
+      TGT_DAY_CLOUDCOVER,
+      TGT_DAY_UVINDEX,
+      TGT_DAY_CONDITIONS,
+      TGT_DAY_ICON,
+      TGT_DAY_SUNRISE,
+      TGT_DAY_SUNSET,
+
+      TGT_HOUR_DATETIME,
+      TGT_HOUR_EPOCH,
+      TGT_HOUR_TEMP,
+      TGT_HOUR_FEELS,
+      TGT_HOUR_DEW,
+      TGT_HOUR_HUMIDITY,
+      TGT_HOUR_PRECIP,
+      TGT_HOUR_PRECIPPROB,
+      TGT_HOUR_SNOW,
+      TGT_HOUR_WINDSPEED,
+      TGT_HOUR_WINDDIR,
+      TGT_HOUR_PRESSURE,
+      TGT_HOUR_VISIBILITY,
+      TGT_HOUR_CLOUDCOVER,
+      TGT_HOUR_UVINDEX,
+      TGT_HOUR_CONDITIONS,
+      TGT_HOUR_ICON
+    };
+
+    enum : uint32_t {
+      CUR_BIT_TEMP = 1u << 0,
+      CUR_BIT_FEELS = 1u << 1,
+      DAY_BIT_DATE = 1u << 0,
+      DAY_BIT_MAXTEMP = 1u << 1,
+      DAY_BIT_MINTEMP = 1u << 2,
+      HOUR_BIT_TEMP = 1u << 0,
+      HOUR_BIT_FEELS = 1u << 1
+    };
+
+    enum : uint8_t { KIND_OBJ = 0, KIND_ARR = 1 };
+
+    enum : uint8_t {
+      FS_OBJ_FIRST_KEY_OR_END = 0,
+      FS_OBJ_KEY,
+      FS_OBJ_COLON,
+      FS_OBJ_VALUE,
+      FS_OBJ_COMMA_OR_END,
+      FS_ARR_FIRST_VALUE_OR_END,
+      FS_ARR_VALUE,
+      FS_ARR_COMMA_OR_END
+    };
+
+    enum : uint8_t { SC_STRING = 0, SC_NUMBER, SC_TRUE, SC_FALSE, SC_NULL };
+    enum : uint8_t { MODE_NORMAL = 0, MODE_STRING, MODE_NUMBER, MODE_LITERAL };
+
+    enum : uint8_t {
+      NUM_NONE = 0,
+      NUM_SIGN,
+      NUM_ZERO,
+      NUM_INT,
+      NUM_DOT,
+      NUM_FRAC,
+      NUM_EXP,
+      NUM_EXP_SIGN,
+      NUM_EXP_DIGITS
+    };
+
+    enum : uint8_t { STR_ESC_NONE = 0, STR_ESC_SLASH, STR_ESC_UHEX };
+
+    struct Frame {
+      uint8_t ctx;
+      uint8_t kind;
+      uint8_t state;
+      uint16_t index;
+    };
+
+    bool _print;
+    int16_t& _errCode;
+    String& _errStr;
+
+    bool _finished = false;
+    bool _result = false;
+    bool _failed = false;
+    const char* _errorMsg = nullptr;
+    size_t _bytes = 0;
+
+    uint8_t _mode = MODE_NORMAL;
+    uint8_t _depth = 0;
+    Frame _frames[VC_MAX_DEPTH];
+    bool _rootStarted = false;
+    bool _rootCompleted = false;
+    bool _rootIsObject = false;
+    uint8_t _pendingScalar = TGT_SKIP;
+    uint8_t _pendingContainer = CTX_SKIP;
+
+    char _tokBuf[TOKEN_CAP];
+    uint8_t _tokLen = 0;
+    bool _tokOverflow = false;
+    uint8_t _strEsc = STR_ESC_NONE;
+    uint8_t _strHexLeft = 0;
+    uint16_t _strCode = 0;
+
+    uint8_t _numState = NUM_NONE;
+    bool _numNeg = false;
+    double _numMantissa = 0;
+    int _numFracDigits = 0;
+    int _numExpValue = 0;
+    bool _numExpNeg = false;
+
+    uint8_t _litType = SC_TRUE;
+    uint8_t _litPos = 0;
+
+    float _locLat = 0.0f;
+    float _locLon = 0.0f;
+    bool _locLatSeen = false;
+    bool _locLonSeen = false;
+    float _tzOffsetHours = 0.0f;
+    bool _tzOffsetSeen = false;
+    char _tzName[32];
+
+    bool _sawCurrent = false;
+    bool _currentDone = false;
+    uint32_t _curSeen = 0;
+    int _curEpoch = 0;
+    int _curTimeOfDay = -1;
+    float _curPop = 0.0f;
+    bool _curCondAny = false;
+    uint8_t _curBase = 0;
+    uint8_t _curVariant = 0;
+    char _curIconRaw[32];
+    char _curSunrise[16];
+    char _curSunset[16];
+
+    bool _sawDays = false;
+    uint16_t _daysTotal = 0;
+    int _d_count = 0;
+
+    int _dayIndex = 0;
+    uint32_t _daySeen = 0;
+    float _dayPop = 0.0f;
+    bool _dayCondAny = false;
+    bool _dayHoursStarted = false;
+    char _dayIconRaw[32];
+    char _day0Date[16];
+    char _day0Sunrise[16];
+    char _day0Sunset[16];
+    char _daySunrise[16];
+    char _daySunset[16];
+
+    bool _sawHourArray = false;
+    uint16_t _hoursTotal = 0;
+    int _h_count = 0;
+    int _hourIndex = 0;
+    uint32_t _hourSeen = 0;
+    int _hourEpoch = 0;
+    int _hourTimeOfDay = -1;
+    float _hourPop = 0.0f;
+    bool _hourCondAny = false;
+    char _hourIconRaw[32];
+    uint8_t _hourBase[VC_HOUR_CAP];
+    uint8_t _hourVariant[VC_HOUR_CAP];
+    int _hourEpochArr[VC_HOUR_CAP];
+    int16_t _hourTimeSec[VC_HOUR_CAP];
+
+    bool fail(const char* msg) {
+      if (!_failed) {
+        _failed = true;
+        _errorMsg = msg;
+        _errCode = -1;
+        _errStr = msg;
+        
+      }
+      return false;
+    }
+
+    static int toIntValue(double v) {
+      if (v > 2147483647.0) return 2147483647;
+      if (v < -2147483648.0) return -2147483647 - 1;
+      return (int)(v >= 0 ? v + 0.5 : v - 0.5);
+    }
+
+    static int roundToInt(float v) {
+      return (int)(v >= 0 ? v + 0.5f : v - 0.5f);
+    }
+
+    static void copyField(char* dst, size_t cap, const char* src) {
+      if (!dst || !cap) return;
+      size_t i = 0;
+      if (src) {
+        while (i + 1 < cap && src[i]) {
+          dst[i] = src[i];
+          i++;
+        }
+      }
+      dst[i] = '\0';
+    }
+
+    void appendTok(char c) {
+      if (_tokLen + 1 < TOKEN_CAP) {
+        _tokBuf[_tokLen++] = c;
+        _tokBuf[_tokLen] = '\0';
+      } else {
+        _tokOverflow = true;
+      }
+    }
+
+    void appendTokUtf8(uint16_t cp) {
+      size_t len = _tokLen;
+      if (cp <= 0x7F) {
+        appendTok((char)cp);
+        return;
+      } else if (cp <= 0x7FF) {
+        if (len + 2 < TOKEN_CAP) {
+          _tokBuf[len++] = (char)(0xC0 | (cp >> 6));
+          _tokBuf[len++] = (char)(0x80 | (cp & 0x3F));
+          _tokLen = (uint8_t)len;
+          _tokBuf[_tokLen] = '\0';
+        } else {
+          _tokOverflow = true;
+        }
+      } else {
+        if (len + 3 < TOKEN_CAP) {
+          _tokBuf[len++] = (char)(0xE0 | (cp >> 12));
+          _tokBuf[len++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+          _tokBuf[len++] = (char)(0x80 | (cp & 0x3F));
+          _tokLen = (uint8_t)len;
+          _tokBuf[_tokLen] = '\0';
+        } else {
+          _tokOverflow = true;
+        }
+      }
+    }
+
+    static int hexVal(char c) {
+      if (c >= '0' && c <= '9') return c - '0';
+      if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+      if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+      return -1;
+    }
+
+    void startString() {
+      _mode = MODE_STRING;
+      _tokLen = 0;
+      _tokBuf[0] = '\0';
+      _tokOverflow = false;
+      _strEsc = STR_ESC_NONE;
+      _strHexLeft = 0;
+      _strCode = 0;
+    }
+
+    void startLiteral(uint8_t type, char first) {
+      (void)first;
+      _mode = MODE_LITERAL;
+      _litType = type;
+      _litPos = 1;
+    }
+
+    void startNumber(char c) {
+      _mode = MODE_NUMBER;
+      _numNeg = false;
+      _numMantissa = 0;
+      _numFracDigits = 0;
+      _numExpValue = 0;
+      _numExpNeg = false;
+      if (c == '-') {
+        _numNeg = true;
+        _numState = NUM_SIGN;
+      } else if (c == '0') {
+        _numState = NUM_ZERO;
+      } else {
+        _numState = NUM_INT;
+        _numMantissa = (double)(c - '0');
+      }
+    }
+
+    bool consumeStringByte(char c) {
+      if (_strEsc == STR_ESC_NONE) {
+        if (c == '"') {
+          _mode = MODE_NORMAL;
+          handleStringToken(_tokBuf, _tokLen, _tokOverflow);
+          return !_failed;
+        }
+        if (c == '\\') {
+          _strEsc = STR_ESC_SLASH;
+          return true;
+        }
+        if ((unsigned char)c < 0x20) return fail("Visual Crossing: control char in string");
+        appendTok(c);
+        return true;
+      }
+
+      if (_strEsc == STR_ESC_SLASH) {
+        switch (c) {
+          case '"': appendTok('"'); break;
+          case '\\': appendTok('\\'); break;
+          case '/': appendTok('/'); break;
+          case 'b': appendTok('\b'); break;
+          case 'f': appendTok('\f'); break;
+          case 'n': appendTok('\n'); break;
+          case 'r': appendTok('\r'); break;
+          case 't': appendTok('\t'); break;
+          case 'u':
+            _strEsc = STR_ESC_UHEX;
+            _strHexLeft = 4;
+            _strCode = 0;
+            return true;
+          default:
+            return fail("Visual Crossing: bad string escape");
+        }
+        _strEsc = STR_ESC_NONE;
+        return true;
+      }
+
+      int hv = hexVal(c);
+      if (hv < 0) return fail("Visual Crossing: bad unicode escape");
+      _strCode = (uint16_t)((_strCode << 4) | (uint16_t)hv);
+      _strHexLeft--;
+      if (_strHexLeft == 0) {
+        appendTokUtf8(_strCode);
+        _strEsc = STR_ESC_NONE;
+      }
+      return true;
+    }
+
+    bool consumeLiteralByte(char c) {
+      const char* want = "null";
+      if (_litType == SC_TRUE) want = "true";
+      else if (_litType == SC_FALSE) want = "false";
+      if (want[_litPos] == '\0' || c != want[_litPos]) return fail("Visual Crossing: invalid literal");
+      _litPos++;
+      if (want[_litPos] == '\0') {
+        _mode = MODE_NORMAL;
+        handleLiteral(_litType);
+        return !_failed;
+      }
+      return true;
+    }
+
+    int consumeNumberByte(char c) {
+      if (c >= '0' && c <= '9') {
+        int d = c - '0';
+        switch (_numState) {
+          case NUM_SIGN:
+            _numMantissa = (double)d;
+            _numState = (d == 0) ? NUM_ZERO : NUM_INT;
+            return 0;
+          case NUM_ZERO:
+            return fail("Visual Crossing: leading zero in number") ? 0 : -1;
+          case NUM_INT:
+            _numMantissa = _numMantissa * 10.0 + d;
+            return 0;
+          case NUM_DOT:
+            _numMantissa = _numMantissa * 10.0 + d;
+            _numFracDigits = 1;
+            _numState = NUM_FRAC;
+            return 0;
+          case NUM_FRAC:
+            if (_numFracDigits < 350) {
+              _numMantissa = _numMantissa * 10.0 + d;
+              _numFracDigits++;
+            }
+            return 0;
+          case NUM_EXP:
+            _numExpValue = d;
+            _numState = NUM_EXP_DIGITS;
+            return 0;
+          case NUM_EXP_SIGN:
+            _numExpValue = d;
+            _numState = NUM_EXP_DIGITS;
+            return 0;
+          case NUM_EXP_DIGITS:
+            if (_numExpValue < 10000) _numExpValue = _numExpValue * 10 + d;
+            return 0;
+          default:
+            return -1;
+        }
+      }
+
+      if (c == '.') {
+        if (_numState == NUM_ZERO || _numState == NUM_INT) {
+          _numState = NUM_DOT;
+          return 0;
+        }
+        return fail("Visual Crossing: bad decimal point") ? 0 : -1;
+      }
+
+      if (c == 'e' || c == 'E') {
+        if (_numState == NUM_ZERO || _numState == NUM_INT || _numState == NUM_FRAC) {
+          _numState = NUM_EXP;
+          _numExpValue = 0;
+          _numExpNeg = false;
+          return 0;
+        }
+        return fail("Visual Crossing: bad exponent") ? 0 : -1;
+      }
+
+      if (c == '+' || c == '-') {
+        if (_numState == NUM_EXP) {
+          if (c == '-') _numExpNeg = true;
+          _numState = NUM_EXP_SIGN;
+          return 0;
+        }
+        return fail("Visual Crossing: bad number sign") ? 0 : -1;
+      }
+
+      if (_numState != NUM_ZERO && _numState != NUM_INT &&
+          _numState != NUM_FRAC && _numState != NUM_EXP_DIGITS) {
+        return fail("Visual Crossing: incomplete number") ? 0 : -1;
+      }
+
+      finalizeNumber();
+      if (_failed) return -1;
+      return 1;
+    }
+
+    void finalizeNumber() {
+      int exp = (_numExpNeg ? -_numExpValue : _numExpValue) - _numFracDigits;
+      double v;
+      if (_numMantissa == 0.0) {
+        v = 0.0;
+      } else {
+        v = _numMantissa;
+        if (exp != 0) v *= pow(10.0, (double)exp);
+      }
+      if (_numNeg) v = -v;
+      _numState = NUM_NONE;
+      _mode = MODE_NORMAL;
+      handleNumber(v);
+    }
+
+    bool feedByte(char c) {
+      for (;;) {
+        if (_failed) return false;
+        if (_mode == MODE_STRING) return consumeStringByte(c);
+        if (_mode == MODE_LITERAL) return consumeLiteralByte(c);
+        if (_mode == MODE_NUMBER) {
+          int r = consumeNumberByte(c);
+          if (r < 0) return false;
+          if (r == 0) return true;
+          continue;
+        }
+
+        if (c == ' ' || c == '\n' || c == '\r' || c == '\t') return true;
+        if (_rootCompleted) return fail("Visual Crossing: trailing data after JSON");
+        switch (c) {
+          case '{': return handleBeginObj();
+          case '}': return handleEndObj();
+          case '[': return handleBeginArr();
+          case ']': return handleEndArr();
+          case ':': return handleColon();
+          case ',': return handleComma();
+          case '"': startString(); return true;
+          case 't': startLiteral(SC_TRUE, c); return true;
+          case 'f': startLiteral(SC_FALSE, c); return true;
+          case 'n': startLiteral(SC_NULL, c); return true;
+          default:
+            if (c == '-' || (c >= '0' && c <= '9')) {
+              startNumber(c);
+              return true;
+            }
+            return fail("Visual Crossing: unexpected character");
+        }
+      }
+    }
+
+    bool pushFrame(uint8_t ctx, uint8_t kind) {
+      if (_depth >= VC_MAX_DEPTH) return fail("Visual Crossing: depth exceeded");
+      Frame& f = _frames[_depth++];
+      f.ctx = ctx;
+      f.kind = kind;
+      f.state = (kind == KIND_OBJ) ? FS_OBJ_FIRST_KEY_OR_END : FS_ARR_FIRST_VALUE_OR_END;
+      f.index = 0;
+      return true;
+    }
+
+    bool handleBeginObj() {
+      if (_depth == 0) {
+        if (_rootStarted || _rootCompleted) return fail("Visual Crossing: unexpected root object");
+        _rootStarted = true;
+        _rootIsObject = true;
+        return pushFrame(CTX_ROOT, KIND_OBJ);
+      }
+
+      Frame& parent = _frames[_depth - 1];
+      uint8_t ctx = CTX_SKIP;
+
+      if (parent.kind == KIND_OBJ) {
+        if (parent.state != FS_OBJ_VALUE) return fail("Visual Crossing: unexpected object");
+        ctx = _pendingContainer;
+        if (ctx != CTX_CURRENT && ctx != CTX_SKIP)
+          return fail("Visual Crossing: неожиданный объект");
+        _pendingScalar = TGT_SKIP;
+        _pendingContainer = CTX_SKIP;
+      } else {
+        if (parent.state != FS_ARR_FIRST_VALUE_OR_END && parent.state != FS_ARR_VALUE)
+          return fail("Visual Crossing: unexpected object in array");
+        _pendingScalar = TGT_SKIP;
+        _pendingContainer = CTX_SKIP;
+        if (parent.ctx == CTX_DAYS) {
+          if (parent.index < max_dayly_readings && parent.index < VC_DAY_CAP) {
+            _dayIndex = parent.index;
+            _daySeen = 0;
+            _dayPop = 0.0f;
+            _dayCondAny = false;
+            _dayHoursStarted = false;
+            _dayIconRaw[0] = '\0';
+            _daySunrise[0] = '\0';
+            _daySunset[0] = '\0';
+            if (_dayIndex == 0) {
+              _day0Date[0] = '\0';
+              _day0Sunrise[0] = '\0';
+              _day0Sunset[0] = '\0';
+            }
+            SevenTimerClearRecord(Daily[_dayIndex]);
+            ctx = CTX_DAY_ITEM;
+          }
+        } else if (parent.ctx == CTX_DAY_HOURS) {
+          if (parent.index < max_readings && parent.index < VC_HOUR_CAP) {
+            _hourIndex = parent.index;
+            _hourSeen = 0;
+            _hourEpoch = 0;
+            _hourTimeOfDay = -1;
+            _hourPop = 0.0f;
+            _hourCondAny = false;
+            _hourIconRaw[0] = '\0';
+            SevenTimerClearRecord(WxForecast[_hourIndex]);
+            ctx = CTX_HOUR_ITEM;
+          }
+        }
+      }
+
+      if (ctx == CTX_CURRENT) {
+        _sawCurrent = true;
+        _currentDone = false;
+        _curSeen = 0;
+        _curEpoch = 0;
+        _curTimeOfDay = -1;
+        _curPop = 0.0f;
+        _curCondAny = false;
+        _curBase = 0;
+        _curVariant = 0;
+        _curIconRaw[0] = '\0';
+        _curSunrise[0] = '\0';
+        _curSunset[0] = '\0';
+        SevenTimerClearRecord(WxConditions[0]);
+      }
+
+      return pushFrame(ctx, KIND_OBJ);
+    }
+
+    bool handleEndObj() {
+      if (_depth == 0) return fail("Visual Crossing: unexpected }");
+      Frame f = _frames[_depth - 1];
+      if (f.kind != KIND_OBJ) return fail("Visual Crossing: unexpected }");
+      if (f.state != FS_OBJ_FIRST_KEY_OR_END && f.state != FS_OBJ_COMMA_OR_END)
+        return fail("Visual Crossing: unexpected }");
+
+      _depth--;
+
+      if (f.ctx == CTX_CURRENT) {
+        if (!(_curSeen & CUR_BIT_TEMP))
+          return fail("Visual Crossing: неполные данные currentConditions");
+        if (!_curCondAny)
+          return fail("Visual Crossing: отсутствуют условия currentConditions");
+        if (!(_curEpoch > 0 || _curTimeOfDay >= 0))
+          return fail("Visual Crossing: отсутствует время currentConditions");
+        Forecast_record_type& cur = WxConditions[0];
+        if (!(_curSeen & CUR_BIT_FEELS)) cur.FeelsLike = cur.Temperature;
+        cur.PoP = VisualCrossingPercentToRatio(_curPop);
+        VisualCrossingParseIconKind(_curIconRaw, cur.Description.c_str(), _curBase, _curVariant);
+        _currentDone = true;
+      } else if (f.ctx == CTX_HOUR_ITEM) {
+        if (!(_hourSeen & HOUR_BIT_TEMP))
+          return fail("Visual Crossing: неполные данные почасового прогноза");
+        if (!_hourCondAny)
+          return fail("Visual Crossing: отсутствуют условия почасового прогноза");
+        if (!(_hourEpoch > 0 || _hourTimeOfDay >= 0))
+          return fail("Visual Crossing: отсутствует время почасового прогноза");
+        Forecast_record_type& rec = WxForecast[_hourIndex];
+        if (!(_hourSeen & HOUR_BIT_FEELS)) rec.FeelsLike = rec.Temperature;
+        rec.PoP = VisualCrossingPercentToRatio(_hourPop);
+        uint8_t base = 0, variant = 0;
+        VisualCrossingParseIconKind(_hourIconRaw, rec.Description.c_str(), base, variant);
+        _hourBase[_hourIndex] = base;
+        _hourVariant[_hourIndex] = variant;
+        _hourEpochArr[_hourIndex] = _hourEpoch;
+        _hourTimeSec[_hourIndex] = (int16_t)_hourTimeOfDay;
+        if (_hourIndex + 1 > _h_count) _h_count = _hourIndex + 1;
+      } else if (f.ctx == CTX_DAY_ITEM) {
+        if ((_daySeen & (DAY_BIT_DATE | DAY_BIT_MAXTEMP | DAY_BIT_MINTEMP)) !=
+            (DAY_BIT_DATE | DAY_BIT_MAXTEMP | DAY_BIT_MINTEMP))
+          return fail("Visual Crossing: неполные данные дня прогноза");
+        if (!_dayCondAny)
+          return fail("Visual Crossing: отсутствуют условия дня прогноза");
+        Forecast_record_type& rec = Daily[_dayIndex];
+        rec.PoP = VisualCrossingPercentToRatio(_dayPop);
+        char icon[4];
+        VisualCrossingBuildIcon(VisualCrossingIconBase(_dayIconRaw, rec.Description.c_str()),
+                                VisualCrossingIconVariant(_dayIconRaw), 12, true, icon);
+        rec.Icon = icon;
+        rec.IsDay = true;
+        if (_daySunrise[0]) rec.Sunrise = VisualCrossingParseHmsOnPseudoDate(rec.Dt, _daySunrise);
+        if (_daySunset[0]) rec.Sunset = VisualCrossingParseHmsOnPseudoDate(rec.Dt, _daySunset);
+        if (_dayIndex == 0) {
+          copyField(_day0Sunrise, sizeof(_day0Sunrise), _daySunrise);
+          copyField(_day0Sunset, sizeof(_day0Sunset), _daySunset);
+        }
+        if (_dayIndex + 1 > _d_count) _d_count = _dayIndex + 1;
+      }
+
+      if (_failed) return false;
+
+      if (_depth == 0) {
+        _rootCompleted = true;
+        return true;
+      }
+
+      Frame& parent = _frames[_depth - 1];
+      if (parent.kind == KIND_OBJ) {
+        if (parent.state != FS_OBJ_VALUE) return fail("Visual Crossing: object value state");
+        parent.state = FS_OBJ_COMMA_OR_END;
+      } else {
+        if (parent.state != FS_ARR_FIRST_VALUE_OR_END && parent.state != FS_ARR_VALUE)
+          return fail("Visual Crossing: object array state");
+        parent.state = FS_ARR_COMMA_OR_END;
+        parent.index++;
+      }
+      return true;
+    }
+
+    bool handleBeginArr() {
+      if (_depth == 0) {
+        if (_rootStarted || _rootCompleted) return fail("Visual Crossing: unexpected root array");
+        _rootStarted = true;
+        return pushFrame(CTX_SKIP, KIND_ARR);
+      }
+
+      Frame& parent = _frames[_depth - 1];
+      uint8_t ctx = CTX_SKIP;
+
+      if (parent.kind == KIND_OBJ) {
+        if (parent.state != FS_OBJ_VALUE) return fail("Visual Crossing: unexpected array");
+        ctx = _pendingContainer;
+        if (ctx != CTX_DAYS && ctx != CTX_DAY_HOURS && ctx != CTX_SKIP)
+          return fail("Visual Crossing: неожиданный массив");
+        _pendingScalar = TGT_SKIP;
+        _pendingContainer = CTX_SKIP;
+      } else {
+        if (parent.state != FS_ARR_FIRST_VALUE_OR_END && parent.state != FS_ARR_VALUE)
+          return fail("Visual Crossing: unexpected array in array");
+        _pendingScalar = TGT_SKIP;
+        _pendingContainer = CTX_SKIP;
+      }
+
+      if (ctx == CTX_DAYS) {
+        _sawDays = true;
+        _daysTotal = 0;
+        _d_count = 0;
+      } else if (ctx == CTX_DAY_HOURS) {
+        _sawHourArray = true;
+        _hoursTotal = 0;
+        _h_count = 0;
+        _dayHoursStarted = true;
+      }
+
+      return pushFrame(ctx, KIND_ARR);
+    }
+
+    bool handleEndArr() {
+      if (_depth == 0) return fail("Visual Crossing: unexpected ]");
+      Frame f = _frames[_depth - 1];
+      if (f.kind != KIND_ARR) return fail("Visual Crossing: unexpected ]");
+      if (f.state != FS_ARR_FIRST_VALUE_OR_END && f.state != FS_ARR_COMMA_OR_END)
+        return fail("Visual Crossing: unexpected ]");
+
+      _depth--;
+      if (f.ctx == CTX_DAYS) {
+        _daysTotal = f.index;
+      } else if (f.ctx == CTX_DAY_HOURS) {
+        _hoursTotal = f.index;
+        if (_hoursTotal == 0) return fail("Visual Crossing: отсутствует почасовой прогноз");
+      }
+
+      if (_depth == 0) {
+        _rootCompleted = true;
+        return true;
+      }
+
+      Frame& parent = _frames[_depth - 1];
+      if (parent.kind == KIND_OBJ) {
+        if (parent.state != FS_OBJ_VALUE) return fail("Visual Crossing: array value state");
+        parent.state = FS_OBJ_COMMA_OR_END;
+      } else {
+        if (parent.state != FS_ARR_FIRST_VALUE_OR_END && parent.state != FS_ARR_VALUE)
+          return fail("Visual Crossing: array array state");
+        parent.state = FS_ARR_COMMA_OR_END;
+        parent.index++;
+      }
+      return true;
+    }
+
+    bool handleColon() {
+      if (_depth == 0) return fail("Visual Crossing: unexpected :");
+      Frame& f = _frames[_depth - 1];
+      if (f.kind != KIND_OBJ || f.state != FS_OBJ_COLON) return fail("Visual Crossing: unexpected :");
+      f.state = FS_OBJ_VALUE;
+      return true;
+    }
+
+    bool handleComma() {
+      if (_depth == 0) return fail("Visual Crossing: unexpected ,");
+      Frame& f = _frames[_depth - 1];
+      if (f.kind == KIND_OBJ && f.state == FS_OBJ_COMMA_OR_END) {
+        f.state = FS_OBJ_KEY;
+        return true;
+      }
+      if (f.kind == KIND_ARR && f.state == FS_ARR_COMMA_OR_END) {
+        f.state = FS_ARR_VALUE;
+        return true;
+      }
+      return fail("Visual Crossing: unexpected ,");
+    }
+
+    void classifyKey(uint8_t parentCtx, const char* key, size_t len, bool overflow) {
+      _pendingScalar = TGT_SKIP;
+      _pendingContainer = CTX_SKIP;
+      if (overflow) return;
+      if (strlen(key) != len) return;
+
+      if (parentCtx == CTX_ROOT) {
+        if (!strcmp(key, "latitude")) _pendingScalar = TGT_ROOT_LAT;
+        else if (!strcmp(key, "longitude")) _pendingScalar = TGT_ROOT_LON;
+        else if (!strcmp(key, "timezone")) _pendingScalar = TGT_ROOT_TIMEZONE;
+        else if (!strcmp(key, "tzoffset")) _pendingScalar = TGT_ROOT_TZOFFSET;
+        else if (!strcmp(key, "days")) _pendingContainer = CTX_DAYS;
+        else if (!strcmp(key, "currentConditions")) _pendingContainer = CTX_CURRENT;
+      } else if (parentCtx == CTX_CURRENT) {
+        if (!strcmp(key, "datetime")) _pendingScalar = TGT_CUR_DATETIME;
+        else if (!strcmp(key, "datetimeEpoch")) _pendingScalar = TGT_CUR_EPOCH;
+        else if (!strcmp(key, "temp")) _pendingScalar = TGT_CUR_TEMP;
+        else if (!strcmp(key, "feelslike")) _pendingScalar = TGT_CUR_FEELS;
+        else if (!strcmp(key, "dew")) _pendingScalar = TGT_CUR_DEW;
+        else if (!strcmp(key, "humidity")) _pendingScalar = TGT_CUR_HUMIDITY;
+        else if (!strcmp(key, "precip")) _pendingScalar = TGT_CUR_PRECIP;
+        else if (!strcmp(key, "precipprob")) _pendingScalar = TGT_CUR_PRECIPPROB;
+        else if (!strcmp(key, "snow")) _pendingScalar = TGT_CUR_SNOW;
+        else if (!strcmp(key, "windspeed")) _pendingScalar = TGT_CUR_WINDSPEED;
+        else if (!strcmp(key, "winddir")) _pendingScalar = TGT_CUR_WINDDIR;
+        else if (!strcmp(key, "pressure")) _pendingScalar = TGT_CUR_PRESSURE;
+        else if (!strcmp(key, "visibility")) _pendingScalar = TGT_CUR_VISIBILITY;
+        else if (!strcmp(key, "cloudcover")) _pendingScalar = TGT_CUR_CLOUDCOVER;
+        else if (!strcmp(key, "uvindex")) _pendingScalar = TGT_CUR_UVINDEX;
+        else if (!strcmp(key, "conditions")) _pendingScalar = TGT_CUR_CONDITIONS;
+        else if (!strcmp(key, "icon")) _pendingScalar = TGT_CUR_ICON;
+        else if (!strcmp(key, "sunrise")) _pendingScalar = TGT_CUR_SUNRISE;
+        else if (!strcmp(key, "sunset")) _pendingScalar = TGT_CUR_SUNSET;
+      } else if (parentCtx == CTX_DAY_ITEM) {
+        if (!strcmp(key, "datetime")) _pendingScalar = TGT_DAY_DATETIME;
+        else if (!strcmp(key, "tempmax")) _pendingScalar = TGT_DAY_MAXTEMP;
+        else if (!strcmp(key, "tempmin")) _pendingScalar = TGT_DAY_MINTEMP;
+        else if (!strcmp(key, "temp")) _pendingScalar = TGT_DAY_TEMP;
+        else if (!strcmp(key, "humidity")) _pendingScalar = TGT_DAY_HUMIDITY;
+        else if (!strcmp(key, "windspeed")) _pendingScalar = TGT_DAY_WINDSPEED;
+        else if (!strcmp(key, "winddir")) _pendingScalar = TGT_DAY_WINDDIR;
+        else if (!strcmp(key, "pressure")) _pendingScalar = TGT_DAY_PRESSURE;
+        else if (!strcmp(key, "visibility")) _pendingScalar = TGT_DAY_VISIBILITY;
+        else if (!strcmp(key, "precip")) _pendingScalar = TGT_DAY_PRECIP;
+        else if (!strcmp(key, "precipprob")) _pendingScalar = TGT_DAY_PRECIPPROB;
+        else if (!strcmp(key, "snow")) _pendingScalar = TGT_DAY_SNOW;
+        else if (!strcmp(key, "cloudcover")) _pendingScalar = TGT_DAY_CLOUDCOVER;
+        else if (!strcmp(key, "uvindex")) _pendingScalar = TGT_DAY_UVINDEX;
+        else if (!strcmp(key, "conditions")) _pendingScalar = TGT_DAY_CONDITIONS;
+        else if (!strcmp(key, "icon")) _pendingScalar = TGT_DAY_ICON;
+        else if (!strcmp(key, "sunrise")) _pendingScalar = TGT_DAY_SUNRISE;
+        else if (!strcmp(key, "sunset")) _pendingScalar = TGT_DAY_SUNSET;
+        else if (!strcmp(key, "hours")) {
+          if (_dayIndex == 0 && !_dayHoursStarted) _pendingContainer = CTX_DAY_HOURS;
+        }
+      } else if (parentCtx == CTX_HOUR_ITEM) {
+        if (!strcmp(key, "datetime")) _pendingScalar = TGT_HOUR_DATETIME;
+        else if (!strcmp(key, "datetimeEpoch")) _pendingScalar = TGT_HOUR_EPOCH;
+        else if (!strcmp(key, "temp")) _pendingScalar = TGT_HOUR_TEMP;
+        else if (!strcmp(key, "feelslike")) _pendingScalar = TGT_HOUR_FEELS;
+        else if (!strcmp(key, "dew")) _pendingScalar = TGT_HOUR_DEW;
+        else if (!strcmp(key, "humidity")) _pendingScalar = TGT_HOUR_HUMIDITY;
+        else if (!strcmp(key, "precip")) _pendingScalar = TGT_HOUR_PRECIP;
+        else if (!strcmp(key, "precipprob")) _pendingScalar = TGT_HOUR_PRECIPPROB;
+        else if (!strcmp(key, "snow")) _pendingScalar = TGT_HOUR_SNOW;
+        else if (!strcmp(key, "windspeed")) _pendingScalar = TGT_HOUR_WINDSPEED;
+        else if (!strcmp(key, "winddir")) _pendingScalar = TGT_HOUR_WINDDIR;
+        else if (!strcmp(key, "pressure")) _pendingScalar = TGT_HOUR_PRESSURE;
+        else if (!strcmp(key, "visibility")) _pendingScalar = TGT_HOUR_VISIBILITY;
+        else if (!strcmp(key, "cloudcover")) _pendingScalar = TGT_HOUR_CLOUDCOVER;
+        else if (!strcmp(key, "uvindex")) _pendingScalar = TGT_HOUR_UVINDEX;
+        else if (!strcmp(key, "conditions")) _pendingScalar = TGT_HOUR_CONDITIONS;
+        else if (!strcmp(key, "icon")) _pendingScalar = TGT_HOUR_ICON;
+      }
+    }
+
+    bool handleStringToken(const char* s, size_t len, bool overflow) {
+      if (_depth > 0) {
+        Frame& f = _frames[_depth - 1];
+        if (f.kind == KIND_OBJ &&
+            (f.state == FS_OBJ_FIRST_KEY_OR_END || f.state == FS_OBJ_KEY)) {
+          f.state = FS_OBJ_COLON;
+          classifyKey(f.ctx, s, len, overflow);
+          return true;
+        }
+      }
+      return handleScalar(SC_STRING, s, len, 0.0);
+    }
+
+    bool handleNumber(double v) { return handleScalar(SC_NUMBER, nullptr, 0, v); }
+    bool handleLiteral(uint8_t kind) { return handleScalar(kind, nullptr, 0, 0.0); }
+
+    bool handleScalar(uint8_t kind, const char* s, size_t len, double num) {
+      if (_depth == 0) return fail("Visual Crossing: unexpected scalar");
+
+      Frame& f = _frames[_depth - 1];
+      if (f.kind == KIND_OBJ) {
+        if (f.state != FS_OBJ_VALUE) return fail("Visual Crossing: unexpected value");
+        uint8_t target = _pendingScalar;
+        _pendingScalar = TGT_SKIP;
+        _pendingContainer = CTX_SKIP;
+        if (target != TGT_SKIP) applyScalar(target, f.ctx, kind, s, len, num);
+        f.state = FS_OBJ_COMMA_OR_END;
+        return !_failed;
+      }
+
+      if (f.state != FS_ARR_FIRST_VALUE_OR_END && f.state != FS_ARR_VALUE)
+        return fail("Visual Crossing: unexpected array value");
+      if (f.ctx == CTX_DAYS || f.ctx == CTX_DAY_HOURS)
+        return fail("Visual Crossing: некорректный элемент массива");
+      f.state = FS_ARR_COMMA_OR_END;
+      f.index++;
+      return true;
+    }
+
+    void applyScalar(uint8_t target, uint8_t ctx, uint8_t kind, const char* s, size_t len, double num) {
+      (void)len;
+      const bool isStr = (kind == SC_STRING);
+      const bool isNum = (kind == SC_NUMBER);
+      const float fval = (float)num;
+      const char* str = s ? s : "";
+
+      switch (target) {
+        case TGT_ROOT_LAT:
+          if (isNum) {
+            _locLat = fval;
+            _locLatSeen = true;
+          }
+          break;
+        case TGT_ROOT_LON:
+          if (isNum) {
+            _locLon = fval;
+            _locLonSeen = true;
+          }
+          break;
+        case TGT_ROOT_TIMEZONE:
+          if (isStr) copyField(_tzName, sizeof(_tzName), str);
+          break;
+        case TGT_ROOT_TZOFFSET:
+          if (isNum) {
+            _tzOffsetHours = fval;
+            _tzOffsetSeen = true;
+          }
+          break;
+
+        case TGT_CUR_DATETIME:
+          if (isStr) _curTimeOfDay = VisualCrossingParseTimeOfDay(str);
+          break;
+        case TGT_CUR_EPOCH:
+          if (isNum) {
+            int ep = toIntValue(num);
+            if (ep > 0) _curEpoch = ep;
+          }
+          break;
+        case TGT_CUR_TEMP:
+          if (isNum) {
+            WxConditions[0].Temperature = fval;
+            _curSeen |= CUR_BIT_TEMP;
+          }
+          break;
+        case TGT_CUR_FEELS:
+          if (isNum) {
+            WxConditions[0].FeelsLike = fval;
+            _curSeen |= CUR_BIT_FEELS;
+          }
+          break;
+        case TGT_CUR_DEW:
+          if (isNum) WxConditions[0].DewPoint = fval;
+          break;
+        case TGT_CUR_HUMIDITY:
+          if (isNum) WxConditions[0].Humidity = fval;
+          break;
+        case TGT_CUR_PRECIP:
+          if (isNum) {
+            WxConditions[0].Rainfall = fval;
+            WxConditions[0].Precipitation = fval;
+          }
+          break;
+        case TGT_CUR_PRECIPPROB:
+          if (isNum) _curPop = fval;
+          break;
+        case TGT_CUR_SNOW:
+          if (isNum) WxConditions[0].Snowfall = fval * 10.0f;
+          break;
+        case TGT_CUR_WINDSPEED:
+          if (isNum) WxConditions[0].Windspeed = fval / 3.6f;
+          break;
+        case TGT_CUR_WINDDIR:
+          if (isNum) WxConditions[0].Winddir = fval;
+          break;
+        case TGT_CUR_PRESSURE:
+          if (isNum) WxConditions[0].Pressure = fval;
+          break;
+        case TGT_CUR_VISIBILITY:
+          if (isNum) WxConditions[0].Visibility = roundToInt(fval * 1000.0f);
+          break;
+        case TGT_CUR_CLOUDCOVER:
+          if (isNum) WxConditions[0].Cloudcover = roundToInt(fval);
+          break;
+        case TGT_CUR_UVINDEX:
+          if (isNum) WxConditions[0].UVI = fval;
+          break;
+        case TGT_CUR_CONDITIONS:
+          if (isStr) {
+            WxConditions[0].Description = str;
+            if (str[0]) _curCondAny = true;
+          }
+          break;
+        case TGT_CUR_ICON:
+          if (isStr) {
+            copyField(_curIconRaw, sizeof(_curIconRaw), str);
+            if (str[0]) _curCondAny = true;
+          }
+          break;
+        case TGT_CUR_SUNRISE:
+          if (isStr) copyField(_curSunrise, sizeof(_curSunrise), str);
+          break;
+        case TGT_CUR_SUNSET:
+          if (isStr) copyField(_curSunset, sizeof(_curSunset), str);
+          break;
+
+        case TGT_DAY_DATETIME:
+          if (isStr) {
+            int dt = WeatherApiParseDateNoon(str);
+            if (dt > 0) {
+              Daily[_dayIndex].Dt = dt;
+              _daySeen |= DAY_BIT_DATE;
+              if (_dayIndex == 0) copyField(_day0Date, sizeof(_day0Date), str);
+            }
+          }
+          break;
+        case TGT_DAY_MAXTEMP:
+          if (isNum) {
+            Daily[_dayIndex].High = fval;
+            _daySeen |= DAY_BIT_MAXTEMP;
+          }
+          break;
+        case TGT_DAY_MINTEMP:
+          if (isNum) {
+            Daily[_dayIndex].Low = fval;
+            _daySeen |= DAY_BIT_MINTEMP;
+          }
+          break;
+        case TGT_DAY_TEMP:
+          if (isNum) Daily[_dayIndex].Temperature = fval;
+          break;
+        case TGT_DAY_HUMIDITY:
+          if (isNum) Daily[_dayIndex].Humidity = fval;
+          break;
+        case TGT_DAY_WINDSPEED:
+          if (isNum) Daily[_dayIndex].Windspeed = fval / 3.6f;
+          break;
+        case TGT_DAY_WINDDIR:
+          if (isNum) Daily[_dayIndex].Winddir = fval;
+          break;
+        case TGT_DAY_PRESSURE:
+          if (isNum) Daily[_dayIndex].Pressure = fval;
+          break;
+        case TGT_DAY_VISIBILITY:
+          if (isNum) Daily[_dayIndex].Visibility = roundToInt(fval * 1000.0f);
+          break;
+        case TGT_DAY_PRECIP:
+          if (isNum) {
+            Daily[_dayIndex].Precipitation = fval;
+            Daily[_dayIndex].Rainfall = fval;
+          }
+          break;
+        case TGT_DAY_PRECIPPROB:
+          if (isNum) _dayPop = fval;
+          break;
+        case TGT_DAY_SNOW:
+          if (isNum) Daily[_dayIndex].Snowfall = fval * 10.0f;
+          break;
+        case TGT_DAY_CLOUDCOVER:
+          if (isNum) Daily[_dayIndex].Cloudcover = roundToInt(fval);
+          break;
+        case TGT_DAY_UVINDEX:
+          if (isNum) Daily[_dayIndex].UVI = fval;
+          break;
+        case TGT_DAY_CONDITIONS:
+          if (isStr) {
+            Daily[_dayIndex].Description = str;
+            if (str[0]) _dayCondAny = true;
+          }
+          break;
+        case TGT_DAY_ICON:
+          if (isStr) {
+            copyField(_dayIconRaw, sizeof(_dayIconRaw), str);
+            if (str[0]) _dayCondAny = true;
+          }
+          break;
+        case TGT_DAY_SUNRISE:
+          if (isStr) copyField(_daySunrise, sizeof(_daySunrise), str);
+          break;
+        case TGT_DAY_SUNSET:
+          if (isStr) copyField(_daySunset, sizeof(_daySunset), str);
+          break;
+
+        case TGT_HOUR_DATETIME:
+          if (isStr) _hourTimeOfDay = VisualCrossingParseTimeOfDay(str);
+          break;
+        case TGT_HOUR_EPOCH:
+          if (isNum) {
+            int ep = toIntValue(num);
+            if (ep > 0) _hourEpoch = ep;
+          }
+          break;
+        case TGT_HOUR_TEMP:
+          if (isNum) {
+            WxForecast[_hourIndex].Temperature = fval;
+            _hourSeen |= HOUR_BIT_TEMP;
+          }
+          break;
+        case TGT_HOUR_FEELS:
+          if (isNum) {
+            WxForecast[_hourIndex].FeelsLike = fval;
+            _hourSeen |= HOUR_BIT_FEELS;
+          }
+          break;
+        case TGT_HOUR_DEW:
+          if (isNum) WxForecast[_hourIndex].DewPoint = fval;
+          break;
+        case TGT_HOUR_HUMIDITY:
+          if (isNum) WxForecast[_hourIndex].Humidity = fval;
+          break;
+        case TGT_HOUR_PRECIP:
+          if (isNum) {
+            WxForecast[_hourIndex].Precipitation = fval;
+            WxForecast[_hourIndex].Rainfall = fval;
+          }
+          break;
+        case TGT_HOUR_PRECIPPROB:
+          if (isNum) _hourPop = fval;
+          break;
+        case TGT_HOUR_SNOW:
+          if (isNum) WxForecast[_hourIndex].Snowfall = fval * 10.0f;
+          break;
+        case TGT_HOUR_WINDSPEED:
+          if (isNum) WxForecast[_hourIndex].Windspeed = fval / 3.6f;
+          break;
+        case TGT_HOUR_WINDDIR:
+          if (isNum) WxForecast[_hourIndex].Winddir = fval;
+          break;
+        case TGT_HOUR_PRESSURE:
+          if (isNum) WxForecast[_hourIndex].Pressure = fval;
+          break;
+        case TGT_HOUR_VISIBILITY:
+          if (isNum) WxForecast[_hourIndex].Visibility = roundToInt(fval * 1000.0f);
+          break;
+        case TGT_HOUR_CLOUDCOVER:
+          if (isNum) WxForecast[_hourIndex].Cloudcover = roundToInt(fval);
+          break;
+        case TGT_HOUR_UVINDEX:
+          if (isNum) WxForecast[_hourIndex].UVI = fval;
+          break;
+        case TGT_HOUR_CONDITIONS:
+          if (isStr) {
+            WxForecast[_hourIndex].Description = str;
+            if (str[0]) _hourCondAny = true;
+          }
+          break;
+        case TGT_HOUR_ICON:
+          if (isStr) {
+            copyField(_hourIconRaw, sizeof(_hourIconRaw), str);
+            if (str[0]) _hourCondAny = true;
+          }
+          break;
+        default:
+          break;
+      }
+    }
+};
+
+class VisualCrossingDecodeSink : public Stream {
+   public:
+    explicit VisualCrossingDecodeSink(VisualCrossingStreamDecoder& decoder) : _decoder(decoder) {}
+
+    int available() override { return 0; }
+    int read() override { return -1; }
+    int peek() override { return -1; }
+    void flush() override {}
+
+    size_t write(uint8_t b) override { return write(&b, 1); }
+    size_t write(const uint8_t* data, size_t size) override {
+      if (_failed || _decoder.failed()) {
+        _failed = true;
+        return 0;
+      }
+      if (!_decoder.feed(data, size)) {
+        _failed = true;
+        return 0;
+      }
+      return size;
+    }
+
+    bool failed() const { return _failed; }
+
+   private:
+    VisualCrossingStreamDecoder& _decoder;
+    bool _failed = false;
+};
+
+class VisualCrossingErrorSink : public Stream {
+   public:
+    int available() override { return 0; }
+    int read() override { return -1; }
+    int peek() override { return -1; }
+    void flush() override {}
+
+    size_t write(uint8_t b) override { return write(&b, 1); }
+    size_t write(const uint8_t* data, size_t size) override {
+      if (_failed) return 0;
+      if (!data && size) {
+        _failed = true;
+        return 0;
+      }
+      for (size_t i = 0; i < size && _len + 1 < sizeof(_buf); i++) {
+        _buf[_len++] = (char)data[i];
+      }
+      _buf[_len] = '\0';
+      return size;
+    }
+
+    bool failed() const { return _failed; }
+    const char* text() const { return _buf; }
+
+   private:
+    char _buf[256];
+    size_t _len = 0;
+    bool _failed = false;
+};
+
+static String VisualCrossingExtractErrorMessage(const char* raw) {
+  if (!raw) return String("");
+  String s(raw);
+  s.trim();
+  if (!s.length()) return String("");
+
+  if (s.startsWith("{")) {
+    int k = s.indexOf("\"message\"");
+    if (k < 0) k = s.indexOf("\"error\"");
+    if (k >= 0) {
+      int colon = s.indexOf(':', k + 7);
+      int q1 = (colon >= 0) ? s.indexOf('"', colon + 1) : -1;
+      if (q1 >= 0) {
+        int q2 = s.indexOf('"', q1 + 1);
+        if (q2 > q1) {
+          String msg = s.substring(q1 + 1, q2);
+          msg.trim();
+          if (msg.length()) return msg;
+        }
+      }
+    }
+  }
+
+  String out = "";
+  for (size_t i = 0; i < s.length() && out.length() < 160; i++) {
+    char c = s[i];
+    if (c == '\r' || c == '\n' || c == '\t') {
+      if (out.length() && out[out.length() - 1] != ' ') out += ' ';
+    } else if ((unsigned char)c >= 0x20) {
+      out += c;
+    }
+  }
+  out.trim();
+  return out;
+}
+
+static void VisualCrossingCopyKey(char* dst, size_t cap, const char* src) {
+  if (!dst || !cap) return;
+  size_t n = 0;
+  if (src) {
+    for (const char* p = src; *p && n + 1 < cap; p++) {
+      if (!isspace((unsigned char)*p)) dst[n++] = *p;
+    }
+  }
+  dst[n] = '\0';
+}
+
+static bool VisualCrossingAppendKeyToUrl(char* url, size_t urlCap, const char* key) {
+  size_t len = strlen(url);
+  if (len + 6 >= urlCap) return false;
+  memcpy(url + len, "&key=", 5);
+  len += 5;
+  for (const char* p = key; p && *p; p++) {
+    unsigned char c = (unsigned char)*p;
+    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+      if (len + 1 >= urlCap) return false;
+      url[len++] = (char)c;
+    } else {
+      if (len + 3 >= urlCap) return false;
+      static const char hex[] = "0123456789ABCDEF";
+      url[len++] = '%';
+      url[len++] = hex[c >> 4];
+      url[len++] = hex[c & 0x0F];
+    }
+  }
+  url[len] = '\0';
+  return true;
+}
+
+bool ReceiveVisualCrossingWeather(WiFiClient& client, bool print, int16_t& errCode, String& errStr) {
+  errCode = 0;
+  errStr = "";
+  printHeap("[VISUALCROSSING] запрос");
+  if (print) DEBUG(SIMBOL_WAR, "[VISUALCROSSING][Receive] FreeHeap before request: ", ESP.getFreeHeap(), " bytes");
+
+  bool useKey = settings.use_visualcrossing_api_key;
+  char keyBuf[40];
+  keyBuf[0] = '\0';
+  if (useKey) {
+    VisualCrossingCopyKey(keyBuf, sizeof(keyBuf), settings.visualcrossing_api_key);
+    if (!keyBuf[0]) {
+      errCode = 401;
+      errStr = "Visual Crossing API key не задан";
+      DEBUG(SIMBOL_ERR, "[VISUALCROSSING] API key не задан");
+      
+      return false;
+    }
+  }
+
+  char url[512];
+  int n = snprintf(url, sizeof(url),
+                   "https://weather.visualcrossing.com/VisualCrossingWebServices/rest/services/timeline/"
+                   "%.5f,%.5f/today/next6days?unitGroup=metric&include=current,hours,days"
+                   "&elements=datetime,datetimeEpoch,temp,feelslike,tempmax,tempmin,dew,humidity,"
+                   "precip,precipprob,snow,windspeed,winddir,pressure,visibility,cloudcover,uvindex,"
+                   "conditions,icon,sunrise,sunset,hours&contentType=json",
+                   settings.latitude, settings.longitude);
+  if (n < 0 || n >= (int)sizeof(url)) {
+    errCode = -1;
+    errStr = "Visual Crossing: слишком длинный URL";
+    
+    return false;
+  }
+  if (useKey && !VisualCrossingAppendKeyToUrl(url, sizeof(url), keyBuf)) {
+    errCode = -1;
+    errStr = "Visual Crossing: слишком длинный API key";
+    
+    return false;
+  }
+
+  client.stop();
+  HTTPClient http;
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+
+  if (!http.begin(url)) {
+    errCode = -1;
+    errStr = "Visual Crossing: ошибка HTTP begin";
+    DEBUG(SIMBOL_ERR, "[VISUALCROSSING] HTTP begin failed");
+    
+    return false;
+  }
+  static const char userAgent[] = NETWORK_NAME " https://github.com/TonTon-Macout/GLUONiCA-WS";
+  http.setUserAgent(userAgent);
+  http.addHeader("Accept", "application/json");
+  http.setAcceptEncoding("gzip");
+  static const char* headerKeys[] = {"Content-Encoding"};
+  http.collectHeaders(headerKeys, 1);
+  http.setConnectTimeout(15000);
+  http.setTimeout(20000);
+
+  if (print) {
+    DEBUG(SIMBOL_INFO, "[VISUALCROSSING] lat: ", String(settings.latitude));
+    DEBUG(SIMBOL_INFO, "[VISUALCROSSING] lon: ", String(settings.longitude));
+    DEBUG(SIMBOL_INFO, "[VISUALCROSSING] useKey: ", useKey ? "yes" : "no");
+  }
+
+  int httpCode = http.GET();
+  if (httpCode <= 0) {
+    errCode = (int16_t)httpCode;
+    errStr = http.errorToString(httpCode);
+    if (!errStr.length()) errStr = "Visual Crossing: ошибка соединения";
+    DEBUG(SIMBOL_ERR, "[VISUALCROSSING] HTTP GET failed code=", httpCode, "");
+    DEBUG(SIMBOL_ERR, "[VISUALCROSSING] HTTP GET error: ", http.errorToString(httpCode));
+    DEBUG(SIMBOL_ERR, "[VISUALCROSSING] WiFi status: ", WiFi.status());
+    DEBUG(SIMBOL_ERR, "[VISUALCROSSING] RSSI: ", String(WiFi.RSSI()));
+    http.end();
+    client.stop();
+    
+    return false;
+  }
+
+  String contentEncoding = http.header("Content-Encoding");
+  contentEncoding.trim();
+  contentEncoding.toLowerCase();
+  bool isGzip = (contentEncoding.indexOf("gzip") >= 0);
+  bool isIdentity = (contentEncoding.length() == 0 || contentEncoding == "identity");
+
+  if (httpCode != HTTP_CODE_OK) {
+    errCode = (int16_t)httpCode;
+    errStr = "";
+    VisualCrossingErrorSink errBody;
+    int streamed = 0;
+    String gzipErr = "";
+    if (isGzip) {
+      GzipStreamSink gz(errBody);
+      if (!gz.failed()) {
+        streamed = http.writeToStream(&gz);
+        if (streamed > 0 && !gz.finish()) {
+          if (gz.errorText()) gzipErr = gz.errorText();
+          streamed = -1;
+        }
+      } else if (gz.errorText()) {
+        gzipErr = gz.errorText();
+        streamed = -1;
+      }
+    } else if (isIdentity) {
+      streamed = http.writeToStream(&errBody);
+    }
     http.end();
     client.stop();
 
-    bool ok = DecodeWeatherApiWeather(weather_payload, payloadSize, print, errCode, errStr);
-    releaseWeatherPayload();
-    return ok;
+    String msg = VisualCrossingExtractErrorMessage(errBody.text());
+    String httpErr = http.errorToString(httpCode);
+    if (msg.length()) {
+      errStr = msg;
+    } else if (httpCode == 401) {
+      errStr = "Visual Crossing: неверный API key (HTTP 401)";
+    } else if (httpCode == 429) {
+      errStr = "Visual Crossing: превышен лимит запросов (HTTP 429)";
+    } else {
+      errStr = "Visual Crossing HTTP ";
+      errStr += httpCode;
+      if (httpErr.length()) {
+        errStr += ": ";
+        errStr += httpErr;
+      }
+    }
+    DEBUG(SIMBOL_ERR, "[VISUALCROSSING] HTTP error code=", httpCode, "");
+    if (msg.length()) DEBUG(SIMBOL_ERR, "[VISUALCROSSING] HTTP error text: ", msg);
+    if (gzipErr.length()) DEBUG(SIMBOL_ERR, "[VISUALCROSSING] error body gzip: ", gzipErr);
+    DEBUG(SIMBOL_ERR, "[VISUALCROSSING] WiFi status: ", WiFi.status());
+    DEBUG(SIMBOL_ERR, "[VISUALCROSSING] RSSI: ", String(WiFi.RSSI()));
+    if (errStr.length()) DEBUG(SIMBOL_ERR, "[VISUALCROSSING] ", errStr);
+    
+    return false;
+  }
+
+  if (!isGzip && !isIdentity) {
+    errCode = -1;
+    errStr = "Visual Crossing: неподдерживаемая Content-Encoding: ";
+    errStr += contentEncoding;
+    http.end();
+    client.stop();
+    DEBUG(SIMBOL_ERR, "[VISUALCROSSING] ", errStr);
+    
+    return false;
+  }
+
+  VisualCrossingStreamDecoder decoder(print, errCode, errStr);
+  VisualCrossingDecodeSink sink(decoder);
+  int bodyTotal = 0;
+  bool gzipOk = true;
+  const char* gzipErr = nullptr;
+
+  if (isGzip) {
+    GzipStreamSink gz(sink);
+    if (!gz.failed()) {
+      bodyTotal = http.writeToStream(&gz);
+      gzipOk = (bodyTotal > 0) ? gz.finish() : false;
+    } else {
+      gzipOk = false;
+      bodyTotal = -1;
+    }
+    if (!gzipOk && gz.errorText()) gzipErr = gz.errorText();
+  } else {
+    bodyTotal = http.writeToStream(&sink);
+  }
+
+  http.end();
+  client.stop();
+  String streamErr = (bodyTotal <= 0) ? http.errorToString(bodyTotal) : String("");
+
+  if (bodyTotal <= 0 || sink.failed() || decoder.failed() || !gzipOk) {
+    if (!errStr.length()) {
+      errCode = (bodyTotal < 0) ? (int16_t)bodyTotal : -1;
+      if (gzipErr && gzipErr[0]) {
+        errStr = gzipErr;
+      } else {
+        errStr = "Visual Crossing: ";
+        if (streamErr.length()) errStr += streamErr;
+        else if (decoder.errorText()) errStr += decoder.errorText();
+        else if (!gzipOk) errStr += "ошибка gzip";
+        else errStr += "ответ не прочитан";
+      }
+    }
+    if (errCode == 0) errCode = -1;
+    DEBUG(SIMBOL_ERR, "[VISUALCROSSING] Stream decode failed: ", errStr);
+    DEBUG(SIMBOL_ERR, "[VISUALCROSSING] HTTP body total: ", bodyTotal, " bytes");
+    
+    return false;
+  }
+
+  printHeap("[VISUALCROSSING] ответ получен");
+  if (print) DEBUG(SIMBOL_INFO, "[VISUALCROSSING] Payload size: ", decoder.bytesReceived(), " bytes");
+
+  bool ok = decoder.finish();
+  if (!ok) {
+    if (errCode == 0) errCode = -1;
+    if (!errStr.length()) errStr = "Visual Crossing: ошибка разбора ответа";
+    DEBUG(SIMBOL_ERR, "[VISUALCROSSING] Decode failed: ", errStr);
+    
+  }
+  return ok;
 }
 
 
@@ -3491,8 +6174,11 @@ String IconToEmoji(String icon) {
 int iso_to_unix(const char* iso) {
   if (!iso || strlen(iso) < 10) return 0;
   struct tm tm = {0};
-  int year, mon, mday, hour=0, min=0, sec=0;
-  sscanf(iso, "%d-%d-%dT%d:%d:%d", &year, &mon, &mday, &hour, &min, &sec);
+  int year = 1970, mon = 1, mday = 1, hour = 0, min = 0, sec = 0;
+  int parsed = sscanf(iso, "%d-%d-%dT%d:%d:%d", &year, &mon, &mday, &hour, &min, &sec);
+  if (parsed < 3) return 0;
+  if (year < 1970 || year > 2100 || mon < 1 || mon > 12 || mday < 1 || mday > 31) return 0;
+  if (hour < 0 || hour > 23 || min < 0 || min > 59 || sec < 0 || sec > 60) return 0;
   tm.tm_year = year - 1900;
   tm.tm_mon  = mon - 1;
   tm.tm_mday = mday;
@@ -3500,7 +6186,8 @@ int iso_to_unix(const char* iso) {
   tm.tm_min  = min;
   tm.tm_sec  = sec;
   tm.tm_isdst = -1;
-  return (int)mktime(&tm);
+  time_t t = mktime(&tm);
+  return t > 0 ? (int)t : 0;
 }
 
 
