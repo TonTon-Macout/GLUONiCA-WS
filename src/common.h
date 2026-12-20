@@ -1,8 +1,11 @@
 #include <Arduino.h>
 #include <HTTPClient.h>
+#include <StreamString.h>
 #include <ctype.h>
 #include <time.h>
-#include <miniz.h>
+#ifdef ESP32
+#include <esp_task_wdt.h>
+#endif
 
 #include "GSONCompat.h"
 extern const int max_readings;
@@ -13,7 +16,7 @@ static inline bool isPlausibleWeatherUnix(int dt) { return dt > 100000000; }
 
 // Структуры 
 typedef struct { // For current Day and Day 1, 2, 3, etc
-  String Time;
+  char Time[32];
   float  High;
   float  Low;
 } HL_record_type;
@@ -22,16 +25,10 @@ HL_record_type  HLReadings[max_dayly_readings];
 
 typedef struct {
   int      Dt;
-  String   Period;
-  String   Icon;
-  String   Trend;
-  String   Main0;
-  String   Forecast0;
-  String   Forecast1;
-  String   Forecast2;
-  String   Description;
-  String   Time;
-  String   Country;
+  char     Icon[4];
+  char     Trend[2];
+  char     Description[64];
+  uint8_t  WeatherSource;
   float    lat;
   float    lon;
   float    Temperature;
@@ -65,6 +62,7 @@ Forecast_record_type  Daily[max_dayly_readings];
 
 // Прототипы
 String ConvertUnixTime(int unix_time);
+void ConvertUnixTime(int unix_time, char* output, size_t output_size);
 float mm_to_inches(float value_mm);
 float hPa_to_inHg(float value_hPa);
 int JulianDate(int d, int m, int y);
@@ -77,16 +75,16 @@ bool DecodeOpenMeteoWeather(const char* payload, size_t length, bool print);
 
 bool ReceiveMetNoWeather(WiFiClient& client, bool print);
 bool DecodeMetNoWeather(const char* payload, size_t length, bool print);
-String MetNoSymbolToIcon(const String& symbol_code);
 
 bool Receive7TimerWeather(WiFiClient& client, bool print);
 bool Decode7TimerWeather(const char* payload, size_t length, bool print);
-String SevenTimerWeatherToIcon(const char* weather);
+void SevenTimerWeatherToIcon(const char* weather, char out[4]);
 
 bool ReceiveWeatherApiWeather(WiFiClient& client, bool print, int16_t& errCode, String& errStr);
 bool ReceiveVisualCrossingWeather(WiFiClient& client, bool print, int16_t& errCode, String& errStr);
+void clearWeatherData();
 
-String WMO_to_Icon(int code, bool is_day = true);
+void WMO_to_Icon(int code, bool is_day, char out[4]);
 int iso_to_unix(const char* iso);
 
 // Общий буфер под ответ погоды. Выделяется лениво только перед запросом
@@ -148,9 +146,206 @@ class WeatherPayloadStream : public Stream {
     bool _overflow = false;
 };
 
+// -----------------------------------------------------------------------------
+// HTTP-клиент с ограниченным временем чтения тела ответа.
+//
+// Штатный HTTPClient::writeToStream() опасен для TLS (NetworkClientSecure):
+// HTTPClient::connected() вызывает available(), который у TLS блокирует
+// управляющий поток в mbedtls_ssl_read() до socket-таймаута, а цикл чтения тела
+// не имеет общего дедлайна. Если сервер перестал присылать тело, но не закрыл
+// соединение, loopTask зависает до срабатывания task watchdog (60 с в этой
+// прошивке) и плата перезагружается.
+//
+// Здесь цикл чтения ограничен дедлайнами по простою и по общему времени,
+// периодически сбрасывается watchdog, а при таймауте сокет закрывается и
+// возвращается ошибка чтения.
+// -----------------------------------------------------------------------------
+class BoundedHTTPClient : public HTTPClient {
+   public:
+    static const uint32_t kStallTimeoutMs = 8000;
+    static const uint32_t kTotalTimeoutMs = 30000;
+
+    // Заменяет HTTPClient::writeToStream: сам разбирает Content-Length и chunked,
+    // но с дедлайнами и принудительным закрытием соединения.
+    int writeToStream(Stream* stream) {
+        if (!stream) return failWith(HTTPC_ERROR_NO_STREAM);
+        if (!_client) return failWith(HTTPC_ERROR_NOT_CONNECTED);
+
+        const uint32_t start = millis();
+        uint32_t lastProgress = start;
+        int result = 0;
+
+        if (_transferEncoding == HTTPC_TE_IDENTITY) {
+            int len = _size;
+            result = readDataBlock(stream, len, lastProgress, start);
+            if (result < 0) return failWith(result);
+            if (_size > 0 && _size != result) return failWith(HTTPC_ERROR_STREAM_WRITE);
+        } else if (_transferEncoding == HTTPC_TE_CHUNKED) {
+            int total = 0;
+            while (true) {
+                if (timedOut(lastProgress, start)) return failWith(HTTPC_ERROR_READ_TIMEOUT);
+                feedWatchdog();
+                String chunkHeader = _client->readStringUntil('\n');
+                if (chunkHeader.length() == 0) return failWith(HTTPC_ERROR_READ_TIMEOUT);
+                chunkHeader.trim();
+                int len = (int)strtol(chunkHeader.c_str(), NULL, 16);
+                if (len > 0) {
+                    int got = readDataBlock(stream, len, lastProgress, start);
+                    if (got < 0) return failWith(got);
+                    if (got != len) return failWith(HTTPC_ERROR_STREAM_WRITE);
+                    total += got;
+                } else {
+                    if (_size <= 0) _size = total;
+                    if (total != _size) return failWith(HTTPC_ERROR_STREAM_WRITE);
+                    break;
+                }
+                uint8_t crlf[2];
+                if (readExact(crlf, 2, lastProgress, start) != 2 || crlf[0] != '\r' || crlf[1] != '\n')
+                    return failWith(HTTPC_ERROR_READ_TIMEOUT);
+                feedWatchdog();
+                delay(0);
+            }
+            result = total;
+        } else {
+            return failWith(HTTPC_ERROR_ENCODING);
+        }
+
+        closeConnection();
+        return result;
+    }
+
+    // Аналог HTTPClient::getString() поверх ограниченного чтения.
+    String getString() {
+        if (_size == 0) return String();
+        StreamString sstring;
+        if (_size > 0) sstring.reserve(_size + 1);
+        int ret = writeToStream(&sstring);
+        if (ret < 0) return String();
+        return sstring;
+    }
+
+   private:
+    static const int kRxChunk = 1024;
+
+    static bool timedOut(uint32_t lastProgress, uint32_t start) {
+        const uint32_t now = millis();
+        return (uint32_t)(now - lastProgress) > kStallTimeoutMs ||
+               (uint32_t)(now - start) > kTotalTimeoutMs;
+    }
+
+    static void feedWatchdog() {
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+        esp_task_wdt_reset();
+#endif
+    }
+
+    void closeConnection() {
+        if (_client) _client->stop();
+        _client = nullptr;
+#ifdef HTTPCLIENT_1_1_COMPATIBLE
+        if (_tcpDeprecated) {
+            _tcpDeprecated.reset(nullptr);
+        }
+#endif
+    }
+
+    int failWith(int error) {
+        closeConnection();
+        return error;
+    }
+
+    int readDataBlock(Stream* stream, int len, uint32_t& lastProgress, uint32_t start) {
+        int buffSize = (len > 0 && len < kRxChunk) ? len : kRxChunk;
+        uint8_t* buff = (uint8_t*)malloc(buffSize);
+        if (!buff) return HTTPC_ERROR_TOO_LESS_RAM;
+
+        int bytesWritten = 0;
+        while (len > 0 || len == -1) {
+            feedWatchdog();
+            if (timedOut(lastProgress, start)) {
+                free(buff);
+                return HTTPC_ERROR_READ_TIMEOUT;
+            }
+            int avail = _client->available();
+            if (avail < 0) {
+                free(buff);
+                return HTTPC_ERROR_CONNECTION_LOST;
+            }
+            if (avail == 0) {
+                // Если available() только что блокировался до socket-таймаута,
+                // не вызываем connected() (это ещё один блокирующий вызов).
+                if (timedOut(lastProgress, start)) {
+                    free(buff);
+                    return HTTPC_ERROR_READ_TIMEOUT;
+                }
+                if (!_client->connected()) break;
+                delay(1);
+                continue;
+            }
+            int toRead = avail;
+            if (toRead > buffSize) toRead = buffSize;
+            if (len > 0 && toRead > len) toRead = len;
+            int n = _client->read(buff, toRead);
+            if (n <= 0) {
+                delay(1);
+                continue;
+            }
+            lastProgress = millis();
+            int written = (int)stream->write(buff, n);
+            if (written != n) {
+                if (stream->getWriteError()) stream->clearWriteError();
+                delay(1);
+                written += (int)stream->write(buff + written, n - written);
+                if (written != n) {
+                    free(buff);
+                    return HTTPC_ERROR_STREAM_WRITE;
+                }
+            }
+            bytesWritten += written;
+            if (stream->getWriteError()) {
+                free(buff);
+                return HTTPC_ERROR_STREAM_WRITE;
+            }
+            if (len > 0) len -= n;
+            delay(0);
+        }
+        free(buff);
+        if (len > 0) return HTTPC_ERROR_CONNECTION_LOST;
+        return bytesWritten;
+    }
+
+    size_t readExact(uint8_t* dst, size_t size, uint32_t& lastProgress, uint32_t start) {
+        size_t got = 0;
+        while (got < size) {
+            feedWatchdog();
+            if (timedOut(lastProgress, start)) return got;
+            int avail = _client->available();
+            if (avail < 0) return got;
+            if (avail == 0) {
+                if (timedOut(lastProgress, start)) return got;
+                if (!_client->connected()) return got;
+                delay(1);
+                continue;
+            }
+            int want = (int)(size - got);
+            if (avail < want) want = avail;
+            int n = _client->read(dst + got, want);
+            if (n <= 0) {
+                delay(1);
+                continue;
+            }
+            got += (size_t)n;
+            lastProgress = millis();
+            delay(0);
+        }
+        return got;
+    }
+};
+
 // Читает тело HTTP-ответа в готовый буфер, не создавая String.
-// HTTPClient::writeToStream сам разбирает Content-Length и chunked.
-static bool receiveHttpPayload(HTTPClient& http, char* buf, size_t cap, size_t& outLen) {
+// BoundedHTTPClient::writeToStream сам разбирает Content-Length и chunked
+// и ограничивает время чтения.
+static bool receiveHttpPayload(BoundedHTTPClient& http, char* buf, size_t cap, size_t& outLen) {
     WeatherPayloadStream sink(buf, cap - 1);  // оставляем место под '\0'
     int total = http.writeToStream(&sink);
     outLen = sink.length();
@@ -166,7 +361,7 @@ bool ReceiveOpenMeteoWeather(WiFiClient& client, bool print) {
   if (print) DEBUG(SIMBOL_WAR, "[OPEN-METEO][Receive] FreeHeap before request: ", ESP.getFreeHeap(), " bytes");
 
   client.stop();
-  HTTPClient http;
+  BoundedHTTPClient http;
 
   // Нужны все используемые на экране параметры: текущая погода,
   // 24 часа почасового прогноза и 7 дней суточного прогноза.
@@ -175,15 +370,15 @@ bool ReceiveOpenMeteoWeather(WiFiClient& client, bool print) {
   snprintf(uri, sizeof(uri),
            "/v1/forecast?latitude=%.5f&longitude=%.5f"
            "&current=temperature_2m,apparent_temperature,dew_point_2m,relative_humidity_2m,"
-           "surface_pressure,cloud_cover,visibility,wind_speed_10m,wind_direction_10m,"
+           "pressure_msl,cloud_cover,visibility,wind_speed_10m,wind_direction_10m,"
            "precipitation,rain,snowfall,weather_code,uv_index,is_day"
            "&hourly=temperature_2m,apparent_temperature,dew_point_2m,relative_humidity_2m,"
            "pressure_msl,cloud_cover,visibility,wind_speed_10m,wind_direction_10m,"
-           "precipitation,rain,snowfall,weather_code,precipitation_probability"
+           "precipitation,rain,snowfall,weather_code,precipitation_probability,is_day"
            "&daily=weather_code,temperature_2m_max,temperature_2m_min,"
            "precipitation_sum,rain_sum,snowfall_sum,"
            "precipitation_probability_max,uv_index_max,sunrise,sunset"
-           "&timezone=auto&forecast_days=7&forecast_hours=24",
+           "&wind_speed_unit=ms&timezone=auto&forecast_days=7&forecast_hours=24",
            settings.latitude, settings.longitude);
 
   if (!http.begin(client, "api.open-meteo.com", 80, uri, true)) {
@@ -202,9 +397,10 @@ bool ReceiveOpenMeteoWeather(WiFiClient& client, bool print) {
   }
 
   const int httpCode = http.GET();
+  printHeap("[OPEN-METEO] HTTP-ответ получен");
 
   if (httpCode != HTTP_CODE_OK) {
-    DEBUG(SIMBOL_ERR, "[OPEN-METEO] HTTP error: ", http.errorToString(httpCode), " (code " + String(httpCode) + ")");
+    DEBUG(SIMBOL_ERR, "[OPEN-METEO] HTTP error: ", http.errorToString(httpCode), " (code ", httpCode, ")");
     DEBUG(SIMBOL_ERR, "[OPEN-METEO] HTTP error: ", http.errorToString(httpCode));
     DEBUG(SIMBOL_ERR, "[OPEN-METEO] WiFi status: ", WiFi.status());
     DEBUG(SIMBOL_ERR, "[OPEN-METEO] RSSI: ", WiFi.RSSI());
@@ -228,15 +424,17 @@ bool ReceiveOpenMeteoWeather(WiFiClient& client, bool print) {
   // Закрываем HTTPS до разбора, освобождая память TLS для GSON.
   http.end();
   client.stop();
-  printHeap("[OPEN-METEO] ответ получен");
+  printHeap("[OPEN-METEO] соединение закрыто");
 
   if (print) {
     DEBUG(SIMBOL_INFO, "[OPEN-METEO] Payload size: ", payloadSize, " bytes");
     DEBUG(SIMBOL_WAR, "[OPEN-METEO][Receive] FreeHeap after HTTP: ", ESP.getFreeHeap(), " bytes");
   }
 
+  clearWeatherData();
   bool ok = DecodeOpenMeteoWeather(weather_payload, payloadSize, print);
   releaseWeatherPayload();
+  printHeap("[OPEN-METEO] после разбора JSON");
   return ok;
 }
 
@@ -274,8 +472,8 @@ bool DecodeOpenMeteoWeather(const char* payload, size_t length, bool print) {
   if (print) DEBUG(SIMBOL_WAR, "=== CURRENT ==============");
 
   JsonObject current = doc["current"];
-  String time_str = current["time"].as<String>();
-  int curDt = iso_to_unix(time_str.c_str());
+  auto time_str = current["time"].entry.c_str();
+  int curDt = iso_to_unix(time_str);
   if (!isPlausibleWeatherUnix(curDt)) {
     DEBUG(SIMBOL_ERR, "[OPEN-METEO] Invalid or missing current time");
     if (print) DEBUG(SIMBOL_WAR, "[OPEN-METEO][Decode] FreeHeap: ", ESP.getFreeHeap(), " bytes");
@@ -292,22 +490,23 @@ bool DecodeOpenMeteoWeather(const char* payload, size_t length, bool print) {
   WxConditions[0].FeelsLike     = current["apparent_temperature"] | 0.0f;
   WxConditions[0].DewPoint      = current["dew_point_2m"]          | 0.0f;
   WxConditions[0].Humidity      = current["relative_humidity_2m"] | 0;
-  WxConditions[0].Pressure      = current["surface_pressure"]     | 0.0f;
+  WxConditions[0].Pressure      = current["pressure_msl"]         | 0.0f;
   WxConditions[0].Cloudcover    = current["cloud_cover"]          | 0;
   WxConditions[0].Visibility    = current["visibility"]           | 0;
   WxConditions[0].Windspeed     = current["wind_speed_10m"]       | 0.0f;
   WxConditions[0].Winddir       = current["wind_direction_10m"]   | 0.0f;
   WxConditions[0].Rainfall      = current["rain"] | current["precipitation"] | 0.0f;
   WxConditions[0].Precipitation = current["precipitation"] | 0.0f;
-  WxConditions[0].Snowfall      = current["snowfall"] | 0.0f;
+  WxConditions[0].Snowfall      = (current["snowfall"] | 0.0f) * 10.0f;
   WxConditions[0].UVI           = current["uv_index"] | 0.0f;
 
   WxConditions[0].IsDay         = current["is_day"] | 1;
 
   int wmo_code                  = current["weather_code"] | 0;
   bool is_day                   = current["is_day"] | 1;
-  WxConditions[0].Icon        = WMO_to_Icon(wmo_code, is_day);
-  WxConditions[0].Description = "";  // 
+  WMO_to_Icon(wmo_code, is_day, WxConditions[0].Icon);
+  WxConditions[0].Description[0] = '\0';
+  WxConditions[0].WeatherSource = 0;
 
   // Sunrise / Sunset из первого дня daily
   JsonArray sunrise_arr = doc["daily"]["sunrise"];
@@ -321,18 +520,19 @@ bool DecodeOpenMeteoWeather(const char* payload, size_t length, bool print) {
   }
 
   if (print) {
-    if(settings.extra_debug)  DEBUG("Unix: " + String(WxConditions[0].Dt));
-    if(settings.extra_debug) DEBUG("Timezone: " + String(WxConditions[0].Timezone));
-    String dateStr = ConvertUnixTime(WxConditions[0].Dt);
-    DEBUG("Date: " + dateStr);
+    if(settings.extra_debug) DEBUG("Unix: ", WxConditions[0].Dt);
+    if(settings.extra_debug) DEBUG("Timezone: ", WxConditions[0].Timezone);
+    char dateBuf[40];
+    ConvertUnixTime(WxConditions[0].Dt, dateBuf, sizeof(dateBuf));
+    DEBUG("Date: ", dateBuf);
 
     if(settings.extra_debug) DEBUG("---");
-    DEBUG("Temp: " + String(WxConditions[0].Temperature));
-    if(settings.extra_debug) DEBUG("Icon: " + WxConditions[0].Icon);
-    if(settings.extra_debug) DEBUG("Pres(Pa): " + String(WxConditions[0].Pressure));
-    if(settings.extra_debug) DEBUG("Humi: " + String(WxConditions[0].Humidity));
-    DEBUG("Rain: " + String(WxConditions[0].Rainfall));
-    DEBUG("Snow: " + String(WxConditions[0].Snowfall));
+    DEBUG("Temp: ", WxConditions[0].Temperature);
+    if(settings.extra_debug) DEBUG("Icon: ", WxConditions[0].Icon);
+    if(settings.extra_debug) DEBUG("Pres(Pa): ", WxConditions[0].Pressure);
+    if(settings.extra_debug) DEBUG("Humi: ", WxConditions[0].Humidity);
+    DEBUG("Rain: ", WxConditions[0].Rainfall);
+    DEBUG("Snow: ", WxConditions[0].Snowfall);
   }
 
 
@@ -346,7 +546,7 @@ bool DecodeOpenMeteoWeather(const char* payload, size_t length, bool print) {
   int h_count = min((int)h_time.size(), max_readings);
 
   for (int r = 0; r < h_count; r++) {
-    if (print) DEBUG("Hour " + String(r) + " --------------");
+    if (print) DEBUG("Hour ", r, " --------------");
 
     WxForecast[r].Dt          = iso_to_unix(h_time[r].as<String>().c_str());
     WxForecast[r].Temperature = doc["hourly"]["temperature_2m"][r]       | 0.0f;
@@ -359,20 +559,22 @@ bool DecodeOpenMeteoWeather(const char* payload, size_t length, bool print) {
     WxForecast[r].Windspeed   = doc["hourly"]["wind_speed_10m"][r]       | 0.0f;
     WxForecast[r].Winddir     = doc["hourly"]["wind_direction_10m"][r]   | 0.0f;
     WxForecast[r].Rainfall    = doc["hourly"]["rain"][r]                 | 0.0f;
-    WxForecast[r].Snowfall    = doc["hourly"]["snowfall"][r]             | 0.0f;
+    WxForecast[r].Snowfall    = (doc["hourly"]["snowfall"][r] | 0.0f) * 10.0f;
     WxForecast[r].PoP         = (doc["hourly"]["precipitation_probability"][r] | 0) / 100.0f;
     WxForecast[r].Precipitation = doc["hourly"]["precipitation"][r] | 0.0f;
 
     int code = doc["hourly"]["weather_code"][r] | 0;
-    WxForecast[r].Icon = WMO_to_Icon(code);
+    bool is_day = doc["hourly"]["is_day"][r] | 1;
+    WMO_to_Icon(code, is_day, WxForecast[r].Icon);
 
     if (print) {
-      if(settings.extra_debug) DEBUG("Unix: " + String(WxForecast[r].Dt));
-      String dateStr = ConvertUnixTime(WxForecast[r].Dt);
-      DEBUG("Dt: " + dateStr);
-      DEBUG("Temp: " + String(WxForecast[r].Temperature));
-      if(settings.extra_debug) DEBUG("Icon: " + WxForecast[r].Icon);
-      DEBUG("Precip: " + String(WxForecast[r].Precipitation));
+      if(settings.extra_debug) DEBUG("Unix: ", WxForecast[r].Dt);
+      char dateBuf[40];
+      ConvertUnixTime(WxForecast[r].Dt, dateBuf, sizeof(dateBuf));
+      DEBUG("Dt: ", dateBuf);
+      DEBUG("Temp: ", WxForecast[r].Temperature);
+      if(settings.extra_debug) DEBUG("Icon: ", WxForecast[r].Icon);
+      DEBUG("Precip: ", WxForecast[r].Precipitation);
     }
   }
 
@@ -395,32 +597,33 @@ bool DecodeOpenMeteoWeather(const char* payload, size_t length, bool print) {
   int d_count = min((int)d_time.size(), max_dayly_readings);
 
   for (int r = 0; r < d_count; r++) {
-    if (print) DEBUG("\nData for DAY - " + String(r) + " --------------");
+    if (print) DEBUG("\nData for DAY - ", r, " --------------");
 
     Daily[r].Dt          = iso_to_unix(d_time[r].as<String>().c_str());
     Daily[r].High        = doc["daily"]["temperature_2m_max"][r] | 0.0f;
     Daily[r].Low         = doc["daily"]["temperature_2m_min"][r] | 0.0f;
     Daily[r].Rainfall    = doc["daily"]["rain_sum"][r]           | 0.0f;
-    Daily[r].Snowfall    = doc["daily"]["snowfall_sum"][r]       | 0.0f;
+    Daily[r].Snowfall    = (doc["daily"]["snowfall_sum"][r] | 0.0f) * 10.0f;
     Daily[r].PoP         = (doc["daily"]["precipitation_probability_max"][r] | 0) / 100.0f;
     Daily[r].UVI         = doc["daily"]["uv_index_max"][r]       | 0.0f;
     Daily[r].Humidity    = 0;  // нет в daily
-    Daily[r].Description = "";
+    Daily[r].Description[0] = '\0';
     Daily[r].Precipitation = doc["daily"]["precipitation_sum"][r] | 0.0f;
 
     int code = doc["daily"]["weather_code"][r] | 0;
-    Daily[r].Icon = WMO_to_Icon(code);
+    WMO_to_Icon(code, true, Daily[r].Icon);
 
     if (print) {
-      if(settings.extra_debug)DEBUG("Unix: " + String(Daily[r].Dt));
-      String dateStr = ConvertUnixTime(Daily[r].Dt);
-      DEBUG("Date: " + dateStr);
-      DEBUG("High Temp  : " + String(Daily[r].High));
-      DEBUG("Low  Temp  : " + String(Daily[r].Low));
-      if(settings.extra_debug)DEBUG("Icon: " + Daily[r].Icon);
-      if(settings.extra_debug)DEBUG("Rain: " + String(Daily[r].Rainfall));
-      if(settings.extra_debug)DEBUG("Snow: " + String(Daily[r].Snowfall));
-      DEBUG("Precipitation: " + String(Daily[r].Precipitation));
+      if(settings.extra_debug) DEBUG("Unix: ", Daily[r].Dt);
+      char dateBuf[40];
+      ConvertUnixTime(Daily[r].Dt, dateBuf, sizeof(dateBuf));
+      DEBUG("Date: ", dateBuf);
+      DEBUG("High Temp  : ", Daily[r].High);
+      DEBUG("Low  Temp  : ", Daily[r].Low);
+      if(settings.extra_debug) DEBUG("Icon: ", Daily[r].Icon);
+      if(settings.extra_debug) DEBUG("Rain: ", Daily[r].Rainfall);
+      if(settings.extra_debug) DEBUG("Snow: ", Daily[r].Snowfall);
+      DEBUG("Precipitation: ", Daily[r].Precipitation);
     }
   }
 
@@ -437,10 +640,10 @@ bool DecodeOpenMeteoWeather(const char* payload, size_t length, bool print) {
   }
   pressure_trend = ((int)(pressure_trend * 10)) / 10.0f;
 
-  WxConditions[0].Trend = "=";
-  if (pressure_trend > 0)  WxConditions[0].Trend = "+";
-  if (pressure_trend < 0)  WxConditions[0].Trend = "-";
-  if (pressure_trend == 0) WxConditions[0].Trend = "0";
+  strlcpy(WxConditions[0].Trend, "=", sizeof(WxConditions[0].Trend));
+  if (pressure_trend > 0) strlcpy(WxConditions[0].Trend, "+", sizeof(WxConditions[0].Trend));
+  if (pressure_trend < 0) strlcpy(WxConditions[0].Trend, "-", sizeof(WxConditions[0].Trend));
+  if (pressure_trend == 0) strlcpy(WxConditions[0].Trend, "0", sizeof(WxConditions[0].Trend));
 
 
   if(print) DEBUG(SIMBOL_WAR, "[OPEN-METEO][Decode] FreeHeap: ", ESP.getFreeHeap(), " bytes");
@@ -488,16 +691,17 @@ bool DecodeOpenMeteoWeatherFromStringHourly(const String& payload, bool print) {
   WxConditions[0].Pressure    = current["pressure_msl"]         | 0.0f;
   WxConditions[0].Cloudcover  = current["cloud_cover"]          | 0;
   WxConditions[0].Visibility  = current["visibility"]           | 0;
-  WxConditions[0].Windspeed   = current["wind_speed_10m"]       | 0.0f;
+  WxConditions[0].Windspeed   = (current["wind_speed_10m"] | 0.0f) / 3.6f;
   WxConditions[0].Winddir     = current["wind_direction_10m"]   | 0.0f;
   WxConditions[0].Rainfall    = current["rain"] | current["precipitation"] | 0.0f;
-  WxConditions[0].Snowfall    = current["snowfall"] | 0.0f;
+  WxConditions[0].Snowfall    = (current["snowfall"] | 0.0f) * 10.0f;
   WxConditions[0].UVI         = current["uv_index"] | 0.0f;
 
   int wmo_code = current["weather_code"] | 0;
   bool is_day  = current["is_day"] | 1;
-  WxConditions[0].Icon        = WMO_to_Icon(wmo_code, is_day);
-  WxConditions[0].Description = "";  // нет прямого аналога description, оставляем пустым
+  WMO_to_Icon(wmo_code, is_day, WxConditions[0].Icon);
+  WxConditions[0].Description[0] = '\0';
+  WxConditions[0].WeatherSource = 0;
 
   // Sunrise / Sunset из первого дня daily
   JsonArray sunrise_arr = doc["daily"]["sunrise"];
@@ -511,11 +715,11 @@ bool DecodeOpenMeteoWeatherFromStringHourly(const String& payload, bool print) {
   }
 
   if (print) {
-    DEBUG("Temp: " + String(WxConditions[0].Temperature));
-    DEBUG("Icon: " + WxConditions[0].Icon);
-    DEBUG("Pres (Pa): " + String(WxConditions[0].Pressure));
-    DEBUG("Humi: " + String(WxConditions[0].Humidity));
-    DEBUG("Rain: " + String(WxConditions[0].Rainfall));
+    DEBUG("Temp: ", WxConditions[0].Temperature);
+    DEBUG("Icon: ", WxConditions[0].Icon);
+    DEBUG("Pres (Pa): ", WxConditions[0].Pressure);
+    DEBUG("Humi: ", WxConditions[0].Humidity);
+    DEBUG("Rain: ", WxConditions[0].Rainfall);
   }
 
   // HOURLY data
@@ -525,7 +729,7 @@ bool DecodeOpenMeteoWeatherFromStringHourly(const String& payload, bool print) {
   int h_count = min((int)h_time.size(), max_readings);
 
   for (int r = 0; r < h_count; r++) {
-    if (print) DEBUG("Hour " + String(r) + " --------------");
+    if (print) DEBUG("Hour ", r, " --------------");
 
     WxForecast[r].Dt          = iso_to_unix(h_time[r].as<String>().c_str());
     WxForecast[r].Temperature = doc["hourly"]["temperature_2m"][r]       | 0.0f;
@@ -535,22 +739,24 @@ bool DecodeOpenMeteoWeatherFromStringHourly(const String& payload, bool print) {
     WxForecast[r].Pressure    = doc["hourly"]["pressure_msl"][r]         | 0.0f;
     WxForecast[r].Cloudcover  = doc["hourly"]["cloud_cover"][r]          | 0;
     WxForecast[r].Visibility  = doc["hourly"]["visibility"][r]           | 0;
-    WxForecast[r].Windspeed   = doc["hourly"]["wind_speed_10m"][r]       | 0.0f;
+    WxForecast[r].Windspeed   = (doc["hourly"]["wind_speed_10m"][r] | 0.0f) / 3.6f;
     WxForecast[r].Winddir     = doc["hourly"]["wind_direction_10m"][r]   | 0.0f;
     WxForecast[r].Rainfall    = doc["hourly"]["rain"][r]                 | 0.0f;
-    WxForecast[r].Snowfall    = doc["hourly"]["snowfall"][r]             | 0.0f;
+    WxForecast[r].Snowfall    = (doc["hourly"]["snowfall"][r] | 0.0f) * 10.0f;
     WxForecast[r].PoP         = (doc["hourly"]["precipitation_probability"][r] | 0) / 100.0f;
 
     int code = doc["hourly"]["weather_code"][r] | 0;
-    WxForecast[r].Icon = WMO_to_Icon(code);
+    bool is_day = doc["hourly"]["is_day"][r] | 1;
+    WMO_to_Icon(code, is_day, WxForecast[r].Icon);
 
     if (print) {
-      DEBUG("Unix: " + String(WxForecast[r].Dt));
-      String dateStr = ConvertUnixTime(WxForecast[r].Dt);
-      DEBUG("Dt: " + dateStr);
-      DEBUG("Temp: " + String(WxForecast[r].Temperature));
-      DEBUG("Icon: " + WxForecast[r].Icon);
-      DEBUG("Rain: " + String(WxForecast[r].Rainfall));
+      DEBUG("Unix: ", WxForecast[r].Dt);
+      char dateBuf[40];
+      ConvertUnixTime(WxForecast[r].Dt, dateBuf, sizeof(dateBuf));
+      DEBUG("Dt: ", dateBuf);
+      DEBUG("Temp: ", WxForecast[r].Temperature);
+      DEBUG("Icon: ", WxForecast[r].Icon);
+      DEBUG("Rain: ", WxForecast[r].Rainfall);
     }
   }
 
@@ -566,29 +772,30 @@ bool DecodeOpenMeteoWeatherFromStringHourly(const String& payload, bool print) {
   int d_count = min((int)d_time.size(), max_dayly_readings);
 
   for (int r = 0; r < d_count; r++) {
-    if (print) DEBUG("\nData for DAY - " + String(r) + " --------------");
+    if (print) DEBUG("\nData for DAY - ", r, " --------------");
 
     Daily[r].Dt          = iso_to_unix(d_time[r].as<String>().c_str());
     Daily[r].High        = doc["daily"]["temperature_2m_max"][r] | 0.0f;
     Daily[r].Low         = doc["daily"]["temperature_2m_min"][r] | 0.0f;
     Daily[r].Rainfall    = doc["daily"]["rain_sum"][r]           | 0.0f;
-    Daily[r].Snowfall    = doc["daily"]["snowfall_sum"][r]       | 0.0f;
+    Daily[r].Snowfall    = (doc["daily"]["snowfall_sum"][r] | 0.0f) * 10.0f;
     Daily[r].PoP         = (doc["daily"]["precipitation_probability_max"][r] | 0) / 100.0f;
     Daily[r].UVI         = doc["daily"]["uv_index_max"][r]       | 0.0f;
     Daily[r].Humidity    = 0;  // нет в daily
-    Daily[r].Description = "";
+    Daily[r].Description[0] = '\0';
 
     int code = doc["daily"]["weather_code"][r] | 0;
-    Daily[r].Icon = WMO_to_Icon(code);
+    WMO_to_Icon(code, true, Daily[r].Icon);
 
     if (print) {
-      DEBUG("Unix: " + String(Daily[r].Dt));
-      String dateStr = ConvertUnixTime(Daily[r].Dt);
-      DEBUG("Date: " + dateStr);
-      DEBUG("High   : " + String(Daily[r].High));
-      DEBUG("Low    : " + String(Daily[r].Low));
-      DEBUG("Icon   : " + Daily[r].Icon);
-      DEBUG("Rain   : " + String(Daily[r].Rainfall));
+      DEBUG("Unix: ", Daily[r].Dt);
+      char dateBuf[40];
+      ConvertUnixTime(Daily[r].Dt, dateBuf, sizeof(dateBuf));
+      DEBUG("Date: ", dateBuf);
+      DEBUG("High   : ", Daily[r].High);
+      DEBUG("Low    : ", Daily[r].Low);
+      DEBUG("Icon   : ", Daily[r].Icon);
+      DEBUG("Rain   : ", Daily[r].Rainfall);
     }
   }
 
@@ -605,10 +812,10 @@ bool DecodeOpenMeteoWeatherFromStringHourly(const String& payload, bool print) {
   }
   pressure_trend = ((int)(pressure_trend * 10)) / 10.0f;
 
-  WxConditions[0].Trend = "=";
-  if (pressure_trend > 0)  WxConditions[0].Trend = "+";
-  if (pressure_trend < 0)  WxConditions[0].Trend = "-";
-  if (pressure_trend == 0) WxConditions[0].Trend = "0";
+  strlcpy(WxConditions[0].Trend, "=", sizeof(WxConditions[0].Trend));
+  if (pressure_trend > 0) strlcpy(WxConditions[0].Trend, "+", sizeof(WxConditions[0].Trend));
+  if (pressure_trend < 0) strlcpy(WxConditions[0].Trend, "-", sizeof(WxConditions[0].Trend));
+  if (pressure_trend == 0) strlcpy(WxConditions[0].Trend, "0", sizeof(WxConditions[0].Trend));
 
 
 
@@ -631,17 +838,26 @@ Code	Description
 95 *	Thunderstorm: Slight or moderate
 96, 99 *	Thunderstorm with slight and heavy hail
  */
-String WMO_to_Icon(int code, bool is_day) {
-  String suffix = is_day ? "d" : "n";
-  if (code == 0)                  return "01" + suffix;
-  if (code == 1 || code == 2)     return "02" + suffix;
-  if (code == 3)                  return "03" + suffix;
-  if (code >= 45 && code <= 48)   return "50" + suffix;
-  if (code >= 51 && code <= 67)   return "09" + suffix;
-  if (code >= 71 && code <= 77)   return "13" + suffix;
-  if (code >= 80 && code <= 82)   return "10" + suffix;
-  if (code >= 95 && code <= 99)   return "11" + suffix;
-  return "04" + suffix;  // overcast
+void WMO_to_Icon(int code, bool is_day, char out[4]) {
+  int base = 4;
+  if (code == 0) base = 1;
+  else if (code == 1 || code == 2) base = 2;
+  else if (code == 3) base = 3;
+  else if (code >= 45 && code <= 48) base = 50;
+  else if (code >= 51 && code <= 67) base = 9;
+  else if (code >= 71 && code <= 77) base = 13;
+  else if (code >= 80 && code <= 82) base = 10;
+  else if (code >= 95 && code <= 99) base = 11;
+
+  if (base >= 10) {
+    out[0] = (char)('0' + base / 10);
+    out[1] = (char)('0' + base % 10);
+  } else {
+    out[0] = '0';
+    out[1] = (char)('0' + base);
+  }
+  out[2] = is_day ? 'd' : 'n';
+  out[3] = '\0';
 }
 
 
@@ -1539,15 +1755,16 @@ class MetNoStreamDecoder {
 
     void printDayDebug(int idx) {
       if (!_print) return;
-      DEBUG("=== DAY " + String(idx) + " ===");
-      String dateStr = ConvertUnixTime(Daily[idx].Dt);
-      DEBUG("Date: " + dateStr);
-      DEBUG("High: " + String(Daily[idx].High));
-      DEBUG("Low : " + String(Daily[idx].Low));
-      DEBUG("Rain: " + String(Daily[idx].Rainfall));
-      DEBUG("Snow: " + String(Daily[idx].Snowfall));
-      DEBUG("Total Precip: " + String(Daily[idx].Precipitation));
-      DEBUG("Icon: " + Daily[idx].Icon);
+      DEBUG("=== DAY ", idx, " ===");
+      char dateBuf[40];
+      ConvertUnixTime(Daily[idx].Dt, dateBuf, sizeof(dateBuf));
+      DEBUG("Date: ", dateBuf);
+      DEBUG("High: ", Daily[idx].High);
+      DEBUG("Low : ", Daily[idx].Low);
+      DEBUG("Rain: ", Daily[idx].Rainfall);
+      DEBUG("Snow: ", Daily[idx].Snowfall);
+      DEBUG("Total Precip: ", Daily[idx].Precipitation);
+      DEBUG("Icon: ", Daily[idx].Icon);
       DEBUG("--------------------------");
     }
 
@@ -1559,7 +1776,7 @@ class MetNoStreamDecoder {
       Daily[_d_count].Rainfall = _dayRain;
       Daily[_d_count].Snowfall = _daySnow;
       Daily[_d_count].Precipitation = _dayRain + _daySnow;
-      Daily[_d_count].Icon = _dayIcon;
+      strlcpy(Daily[_d_count].Icon, _dayIcon, sizeof(Daily[_d_count].Icon));
       if (_print) printDayDebug(_d_count);
       _d_count++;
 
@@ -1626,19 +1843,19 @@ class MetNoStreamDecoder {
 
           char icon[4];
           symbolToIcon(symbol, icon);
-          WxConditions[0].Icon = icon;
+          strlcpy(WxConditions[0].Icon, icon, sizeof(WxConditions[0].Icon));
         } else {
           WxConditions[0].Rainfall = 0;
           WxConditions[0].Snowfall = 0;
           WxConditions[0].Precipitation = 0;
-          WxConditions[0].Icon = "04d";
+          strlcpy(WxConditions[0].Icon, "04d", sizeof(WxConditions[0].Icon));
         }
 
         if (_print) {
-          DEBUG("Temp: " + String(WxConditions[0].Temperature));
-          DEBUG("Icon: " + WxConditions[0].Icon);
-          DEBUG("Rain (1h): " + String(WxConditions[0].Rainfall));
-          DEBUG("Snow (1h): " + String(WxConditions[0].Snowfall));
+          DEBUG("Temp: ", WxConditions[0].Temperature);
+          DEBUG("Icon: ", WxConditions[0].Icon);
+          DEBUG("Rain (1h): ", WxConditions[0].Rainfall);
+          DEBUG("Snow (1h): ", WxConditions[0].Snowfall);
         }
       }
 
@@ -1680,7 +1897,7 @@ class MetNoStreamDecoder {
 
         char icon[4];
         symbolToIcon(symbol, icon);
-        WxForecast[_h_count].Icon = icon;
+        strlcpy(WxForecast[_h_count].Icon, icon, sizeof(WxForecast[_h_count].Icon));
         _h_count++;
       }
 
@@ -1769,7 +1986,7 @@ bool ReceiveMetNoWeather(WiFiClient& client, bool print) {
   printHeap("[MET.NO] запрос");
   client.stop();
   if(print) DEBUG(SIMBOL_WAR, "[MET.NO][Receive] FreeHeap: ", ESP.getFreeHeap(), " bytes");
-  HTTPClient http;
+  BoundedHTTPClient http;
 
   char url[192];
   snprintf(url, sizeof(url),
@@ -1792,8 +2009,10 @@ bool ReceiveMetNoWeather(WiFiClient& client, bool print) {
   if(print) DEBUG(SIMBOL_INFO, "[MET.NO] User-Agent: ", userAgent);
 
   int httpCode = http.GET();
+  printHeap("[MET.NO] HTTP-ответ получен");
 
   if (httpCode == HTTP_CODE_OK) {
+    clearWeatherData();
     MetNoStreamDecoder decoder(print);
     MetNoDecodeSink sink(decoder);
 
@@ -1805,7 +2024,7 @@ bool ReceiveMetNoWeather(WiFiClient& client, bool print) {
     // закрытие HTTP/TLS до финализации и возврата результата.
     http.end();
     client.stop();
-    printHeap("[MET.NO] ответ получен");
+    printHeap("[MET.NO] соединение закрыто");
 
     if (streamed < 0 || sink.failed() || decoder.failed()) {
       if (print) {
@@ -1818,7 +2037,9 @@ bool ReceiveMetNoWeather(WiFiClient& client, bool print) {
     }
 
     if (print) DEBUG(SIMBOL_INFO, "[MET.NO] Payload size: ", decoder.bytesReceived(), " bytes");
-    return decoder.finish();
+    bool ok = decoder.finish();
+    printHeap("[MET.NO] после разбора JSON");
+    return ok;
   } 
   else {
     DEBUG(SIMBOL_ERR, "[MET.NO] HTTP error code: ", httpCode, "");
@@ -1850,29 +2071,6 @@ bool DecodeMetNoWeather(const char* payload, size_t length, bool print) {
   return decoder.finish();
 }
 
-String MetNoSymbolToIcon(const String& symbol_code) {
-  // Проверяем исходную строку напрямую: копия String и три replace()
-  // здесь не нужны. Маркеры day/night не мешают поиску погодного кода.
-  const bool isNight = symbol_code.indexOf("_night") != -1;
-  const char* code = "04";
-
-  // Порядок проверок сохраняет прежний приоритет погодных символов.
-  if (symbol_code.indexOf("thunder") != -1) code = "11";
-  else if (symbol_code.indexOf("snow") != -1) code = "13";
-  else if (symbol_code.indexOf("sleet") != -1) code = "13";
-  else if (symbol_code.indexOf("showers") != -1) code = "09";
-  else if (symbol_code.indexOf("rain") != -1) code = "10";
-  else if (symbol_code.indexOf("fog") != -1) code = "50";
-  else if (symbol_code.indexOf("clearsky") != -1) code = "01";
-  else if (symbol_code.indexOf("fair") != -1) code = "02";
-  else if (symbol_code.indexOf("partlycloudy") != -1) code = "03";
-
-  char icon[4] = { code[0], code[1], isNight ? 'n' : 'd', '\0' };
-  return String(icon);
-}
-
-
-
 //7Timer.info #####################################################################################
 // Сервис отдаёт прогноз CIVIL по модели GFS: шаг 3 часа, 8 суток.
 // Часть полей (давление, УФ-индекс, видимость, восход/закат, ощущаемая
@@ -1880,41 +2078,13 @@ String MetNoSymbolToIcon(const String& symbol_code) {
 // приближённо, чтобы не ломать экран и веб-интерфейс.
 
 void SevenTimerClearRecord(Forecast_record_type& rec) {
-  rec.Dt = 0;
-  rec.Period = "";
-  rec.Icon = "";
-  rec.Trend = "";
-  rec.Main0 = "";
-  rec.Forecast0 = "";
-  rec.Forecast1 = "";
-  rec.Forecast2 = "";
-  rec.Description = "";
-  rec.Time = "";
-  rec.Country = "";
-  rec.lat = 0.0f;
-  rec.lon = 0.0f;
-  rec.Temperature = 0.0f;
-  rec.FeelsLike = 0.0f;
-  rec.Humidity = 0.0f;
-  rec.DewPoint = 0.0f;
-  rec.High = 0.0f;
-  rec.Low = 0.0f;
-  rec.Winddir = 0.0f;
-  rec.Windspeed = 0.0f;
-  rec.Rainfall = 0.0f;
-  rec.Snowfall = 0.0f;
-  rec.Pressure = 0.0f;
-  rec.Cloudcover = 0;
-  rec.Visibility = 0;
-  rec.Sunrise = 0;
-  rec.Sunset = 0;
-  rec.Moonrise = 0;
-  rec.Moonset = 0;
-  rec.Timezone = 0;
-  rec.UVI = 0.0f;
-  rec.PoP = 0.0f;
-  rec.Precipitation = 0.0f;
-  rec.IsDay = false;
+  memset(&rec, 0, sizeof(rec));
+}
+
+void clearWeatherData() {
+  SevenTimerClearRecord(WxConditions[0]);
+  for (int i = 0; i < max_readings; i++) SevenTimerClearRecord(WxForecast[i]);
+  for (int i = 0; i < max_dayly_readings; i++) SevenTimerClearRecord(Daily[i]);
 }
 
 float SevenTimerPrecipRate(int level) {
@@ -2009,23 +2179,29 @@ bool SevenTimerCalcSun(int year, int month, int day, float lat, float lon, int t
   return true;
 }
 
-String SevenTimerWeatherToIcon(const char* weather) {
-    String w = weather ? weather : "";
-    String suffix = (w.indexOf("night") != -1) ? "n" : "d";
-    String base = w;
-    base.replace("day", "");
-    base.replace("night", "");
+void SevenTimerWeatherToIcon(const char* weather, char out[4]) {
+    const char* w = weather ? weather : "";
+    int base = 4;
 
-    if (base == "clear") return "01" + suffix;
-    if (base == "pcloudy") return "02" + suffix;
-    if (base == "mcloudy") return "03" + suffix;
-    if (base == "cloudy") return "04" + suffix;
-    if (base == "humid") return "50" + suffix;
-    if (base.startsWith("ts")) return "11" + suffix;
-    if (base == "lightsnow" || base == "snow" || base == "rainsnow") return "13" + suffix;
-    if (base == "lightrain" || base == "oshower" || base == "ishower") return "09" + suffix;
-    if (base == "rain") return "10" + suffix;
-    return "04" + suffix;
+    if (strstr(w, "clear")) base = 1;
+    else if (strstr(w, "pcloudy")) base = 2;
+    else if (strstr(w, "mcloudy")) base = 3;
+    else if (strstr(w, "cloudy")) base = 4;
+    else if (strstr(w, "humid")) base = 50;
+    else if (strncmp(w, "ts", 2) == 0) base = 11;
+    else if (strstr(w, "lightsnow") || strstr(w, "snow") || strstr(w, "rainsnow")) base = 13;
+    else if (strstr(w, "lightrain") || strstr(w, "oshower") || strstr(w, "ishower")) base = 9;
+    else if (strstr(w, "rain")) base = 10;
+
+    if (base >= 10) {
+        out[0] = (char)('0' + base / 10);
+        out[1] = (char)('0' + base % 10);
+    } else {
+        out[0] = '0';
+        out[1] = (char)('0' + base);
+    }
+    out[2] = strstr(w, "night") ? 'n' : 'd';
+    out[3] = '\0';
 }
 
 void SevenTimerParsePoint(JsonObject item, int initUnix, int tzOffset, Forecast_record_type& rec) {
@@ -2044,7 +2220,10 @@ void SevenTimerParsePoint(JsonObject item, int initUnix, int tzOffset, Forecast_
   JsonVariant rhVal = item["rh2m"];
   int humidity = 0;
   if (!rhVal.isNull()) {
-    if (rhVal.is<const char*>()) { String rhText = rhVal.as<String>(); humidity = atoi(rhText.c_str()); }
+    if (rhVal.is<const char*>()) {
+      auto rhText = rhVal.entry.c_str();
+      humidity = atoi(rhText);
+    }
     else humidity = rhVal.as<int>();
   }
   if (humidity < 0) humidity = 0;
@@ -2056,19 +2235,19 @@ void SevenTimerParsePoint(JsonObject item, int initUnix, int tzOffset, Forecast_
 
   JsonObject wind = item["wind10m"].as<JsonObject>();
   rec.Windspeed = SevenTimerWindSpeed(wind["speed"] | 0);
-  String windDirection = wind["direction"] | String("N");
-  rec.Winddir = SevenTimerWindDir(windDirection.c_str());
+  auto windDirection = wind["direction"].entry.c_str();
+  rec.Winddir = SevenTimerWindDir(windDirection);
 
   float precip = SevenTimerPrecipRate(item["prec_amount"] | 0) * 3.0f;
-  String ptype = item["prec_type"] | String("none");
-  if (ptype == "none") {
+  auto ptype = item["prec_type"].entry.c_str();
+  if (strcmp(ptype, "none") == 0) {
     precip = 0.0f;
     rec.Rainfall = 0.0f;
     rec.Snowfall = 0.0f;
-  } else if (ptype == "snow") {
+  } else if (strcmp(ptype, "snow") == 0) {
     rec.Rainfall = 0.0f;
     rec.Snowfall = precip;
-  } else if (ptype == "frzr" || ptype == "icep") {
+  } else if (strcmp(ptype, "frzr") == 0 || strcmp(ptype, "icep") == 0) {
     rec.Rainfall = precip * 0.5f;
     rec.Snowfall = precip * 0.5f;
   } else {
@@ -2077,15 +2256,15 @@ void SevenTimerParsePoint(JsonObject item, int initUnix, int tzOffset, Forecast_
   }
   rec.Precipitation = precip;
 
-  String weather = item["weather"] | String("");
-  rec.Icon = SevenTimerWeatherToIcon(weather.c_str());
-  rec.Description = weather;
-  String w = weather;
-  rec.IsDay = (w.indexOf("night") == -1);
+  auto weather = item["weather"].entry.c_str();
+  SevenTimerWeatherToIcon(weather, rec.Icon);
+  strlcpy(rec.Description, weather, sizeof(rec.Description));
+  rec.WeatherSource = 0;
+  rec.IsDay = (strstr(weather, "night") == nullptr);
 
   // В CIVIL-прогнозе 7Timer этих полей нет.
   rec.Pressure = 0.0f;   // давление отсутствует
-  rec.Trend = "";        // тренд давления отсутствует
+  rec.Trend[0] = '\0';   // тренд давления отсутствует
   rec.Visibility = 0;    // видимость отсутствует
   rec.UVI = 0.0f;        // УФ-индекс отсутствует
   rec.PoP = 0.0f;        // вероятность осадков отсутствует
@@ -2096,18 +2275,21 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
     client.stop();
     
 
-    HTTPClient http;
+    BoundedHTTPClient http;
     http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
 
     char url[192];
+    // api.pl для части координат отвечает 302 на https://www.7timer.info/bin/civil.php;
+    // HTTPClient не умеет следовать редиректу со сменой протокола (http -> https),
+    // поэтому сразу обращаемся к конечному эндпоинту civil.php по HTTP.
     snprintf(url, sizeof(url),
-             "http://www.7timer.info/bin/api.pl?lon=%.3f&lat=%.3f"
-             "&product=civil&output=json&unit=metric&tzshift=0",
+             "http://www.7timer.info/bin/civil.php?lon=%.3f&lat=%.3f"
+             "&ac=0&unit=metric&output=json&tzshift=0&points=24",
              settings.longitude, settings.latitude);
 
     // DNS-диагностика
     IPAddress ip;
-    if (WiFi.hostByName("www.7timer.info", ip)) {
+    if (WiFi.hostByName("7timer.info", ip)) {
         DEBUG(SIMBOL_INFO, "[7TIMER] DNS IP: ", ip.toString());
     } else {
         DEBUG(SIMBOL_ERR, "[7TIMER] DNS resolution failed");
@@ -2129,7 +2311,7 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
     http.setConnectTimeout(10000);
     http.setTimeout(15000);
 
-    if (print) DEBUG(SIMBOL_INFO, "[7TIMER] Url: ", String(url));
+    if (print) DEBUG(SIMBOL_INFO, "[7TIMER] Url: ", url);
 
     if (!allocateWeatherPayload()) {
         DEBUG(SIMBOL_ERR, "[7TIMER] Payload buffer allocation failed");
@@ -2139,6 +2321,7 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
     }
 
     int httpCode = http.GET();
+    printHeap("[7TIMER] HTTP-ответ получен");
 
     if (httpCode == HTTP_CODE_OK) {
         size_t payloadSize = 0;
@@ -2150,7 +2333,7 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
             return false;
         }
 
-        printHeap("[7TIMER] ответ получен");
+        printHeap("[7TIMER] тело ответа прочитано");
 
         if (print) DEBUG(SIMBOL_INFO, "[7TIMER] SUCCESS! Payload size: ", payloadSize, " bytes");
 
@@ -2158,19 +2341,22 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
         http.end();
         client.stop();
 
-        printHeap("[7TIMER] после освобождения HTTP");
+        printHeap("[7TIMER] соединение закрыто");
 
+        clearWeatherData();
         bool ok = Decode7TimerWeather(weather_payload, payloadSize, print);
         releaseWeatherPayload();
 
-        printHeap("[7TIMER] после разбора");
+        printHeap("[7TIMER] после разбора JSON");
         return ok;
     }
 
-    DEBUG(SIMBOL_ERR, "[7TIMER] HTTP error code: ", String(httpCode));
+    DEBUG(SIMBOL_ERR, "[7TIMER] HTTP error code: ", httpCode);
     DEBUG(SIMBOL_ERR, "[7TIMER] HTTP error: ", http.errorToString(httpCode));
-    DEBUG(SIMBOL_ERR, "[7TIMER] WiFi status: ", String(WiFi.status()));
-    DEBUG(SIMBOL_ERR, "[7TIMER] RSSI: ", String(WiFi.RSSI()));
+    if (http.getLocation().length())
+        DEBUG(SIMBOL_ERR, "[7TIMER] Location: ", http.getLocation());
+    DEBUG(SIMBOL_ERR, "[7TIMER] WiFi status: ", WiFi.status());
+    DEBUG(SIMBOL_ERR, "[7TIMER] RSSI: ", WiFi.RSSI());
 
     http.end();
     client.stop();
@@ -2222,10 +2408,10 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
         return false;
     }
 
-    String initStr = doc["init"] | String("");
+    auto initStr = doc["init"].entry.c_str();
     int initYear = 0, initMonth = 0, initDay = 0, initHour = 0;
-    if (initStr.length() >= 10) {
-        sscanf(initStr.c_str(), "%4d%2d%2d%2d", &initYear, &initMonth, &initDay, &initHour);
+    if (strlen(initStr) >= 10) {
+        sscanf(initStr, "%4d%2d%2d%2d", &initYear, &initMonth, &initDay, &initHour);
     }
     char initIso[32];
     snprintf(initIso, sizeof(initIso), "%04d-%02d-%02dT%02d:00:00", initYear, initMonth, initDay, initHour);
@@ -2253,10 +2439,9 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
                               settings.latitude, settings.longitude, tzOffset, sunrise, sunset)) {
             WxConditions[0].Sunrise = sunrise;
             WxConditions[0].Sunset = sunset;
-            String w = WxConditions[0].Description;
-            if (w.indexOf("night") != -1)
+            if (strstr(WxConditions[0].Description, "night"))
                 WxConditions[0].IsDay = false;
-            else if (w.indexOf("day") != -1)
+            else if (strstr(WxConditions[0].Description, "day"))
                 WxConditions[0].IsDay = true;
             else
                 WxConditions[0].IsDay = (WxConditions[0].Dt >= sunrise && WxConditions[0].Dt < sunset);
@@ -2264,13 +2449,13 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
     }
 
     if (print) {
-        DEBUG("Init: " + initStr);
-        DEBUG("Temp: " + String(WxConditions[0].Temperature));
-        DEBUG("Hum: " + String(WxConditions[0].Humidity));
-        DEBUG("Wind: " + String(WxConditions[0].Windspeed) + " м/с, " + String(WxConditions[0].Winddir) + "°");
-        DEBUG("Icon: " + WxConditions[0].Icon);
-        DEBUG("Rain (3h): " + String(WxConditions[0].Rainfall));
-        DEBUG("Snow (3h): " + String(WxConditions[0].Snowfall));
+        DEBUG("Init: ", static_cast<const char*>(initStr));
+        DEBUG("Temp: ", WxConditions[0].Temperature);
+        DEBUG("Hum: ", WxConditions[0].Humidity);
+        DEBUG("Wind: ", WxConditions[0].Windspeed, " м/с, ", WxConditions[0].Winddir, "°");
+        DEBUG("Icon: ", WxConditions[0].Icon);
+        DEBUG("Rain (3h): ", WxConditions[0].Rainfall);
+        DEBUG("Snow (3h): ", WxConditions[0].Snowfall);
         DEBUG("Sunrise: " + ConvertUnixTime(WxConditions[0].Sunrise));
         DEBUG("Sunset: " + ConvertUnixTime(WxConditions[0].Sunset));
     }
@@ -2287,13 +2472,13 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
     // ==================== DAILY (агрегация по локальным суткам) ====================
     if (print) DEBUG(SIMBOL_WAR, "=== DAILY ===");
     int d_count = 0;
-    String currentDay = "";
+    char currentDay[11] = "";
     float dayHigh = -1000.0f;
     float dayLow = 1000.0f;
     float dayRain = 0.0f;
     float daySnow = 0.0f;
-    String dayIcon = "04d";
-    String dayDesc = "";
+    char dayIcon[4] = "04d";
+    char dayDesc[64] = "";
     int bestHourDiff = 999;
     Forecast_record_type point;
 
@@ -2306,12 +2491,15 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
         if (!tmv) continue;
         char dayBuf[16];
         strftime(dayBuf, sizeof(dayBuf), "%Y-%m-%d", tmv);
-        String day(dayBuf);
+        char day[11];
+        strlcpy(day, dayBuf, sizeof(day));
 
-        if (currentDay.length() && day != currentDay) {
+        if (currentDay[0] && strcmp(day, currentDay) != 0) {
             if (d_count < max_dayly_readings) {
                 SevenTimerClearRecord(Daily[d_count]);
-                Daily[d_count].Dt = iso_to_unix((currentDay + "T12:00:00").c_str());
+                char dateBuf[32];
+                snprintf(dateBuf, sizeof(dateBuf), "%sT12:00:00", currentDay);
+                Daily[d_count].Dt = iso_to_unix(dateBuf);
                 Daily[d_count].Timezone = tzOffset;
                 Daily[d_count].lat = settings.latitude;
                 Daily[d_count].lon = settings.longitude;
@@ -2320,25 +2508,25 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
                 Daily[d_count].Rainfall = dayRain;
                 Daily[d_count].Snowfall = daySnow;
                 Daily[d_count].Precipitation = dayRain + daySnow;
-                Daily[d_count].Icon = dayIcon;
-                Daily[d_count].Description = dayDesc;
+                strlcpy(Daily[d_count].Icon, dayIcon, sizeof(Daily[d_count].Icon));
+                strlcpy(Daily[d_count].Description, dayDesc, sizeof(Daily[d_count].Description));
                 if (print) {
-                    DEBUG("Day " + String(d_count) + ": " + currentDay);
-                    DEBUG("  High: " + String(dayHigh) + " Low: " + String(dayLow) + " Precip: " + String(dayRain + daySnow));
-                    DEBUG("  Icon: " + dayIcon);
+                    DEBUG("Day ", d_count, ": ", currentDay);
+                    DEBUG("  High: ", dayHigh, " Low: ", dayLow, " Precip: ", dayRain + daySnow);
+                    DEBUG("  Icon: ", dayIcon);
                 }
                 d_count++;
             }
-            currentDay = day;
+            strlcpy(currentDay, day, sizeof(currentDay));
             dayHigh = -1000.0f;
             dayLow = 1000.0f;
             dayRain = 0.0f;
             daySnow = 0.0f;
-            dayIcon = "04d";
-            dayDesc = "";
+            strlcpy(dayIcon, "04d", sizeof(dayIcon));
+            dayDesc[0] = '\0';
             bestHourDiff = 999;
-        } else if (!currentDay.length()) {
-            currentDay = day;
+        } else if (!currentDay[0]) {
+            strlcpy(currentDay, day, sizeof(currentDay));
         }
 
         if (point.Temperature > dayHigh) dayHigh = point.Temperature;
@@ -2347,16 +2535,18 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
         daySnow += point.Snowfall;
 
         int diff = abs(tmv->tm_hour - 12);
-        if (diff < bestHourDiff && point.Icon.length() > 0) {
+        if (diff < bestHourDiff && point.Icon[0]) {
             bestHourDiff = diff;
-            dayIcon = point.Icon;
-            dayDesc = point.Description;
+            strlcpy(dayIcon, point.Icon, sizeof(dayIcon));
+            strlcpy(dayDesc, point.Description, sizeof(dayDesc));
         }
     }
 
-    if (currentDay.length() && d_count < max_dayly_readings) {
+    if (currentDay[0] && d_count < max_dayly_readings) {
         SevenTimerClearRecord(Daily[d_count]);
-        Daily[d_count].Dt = iso_to_unix((currentDay + "T12:00:00").c_str());
+        char dateBuf[32];
+        snprintf(dateBuf, sizeof(dateBuf), "%sT12:00:00", currentDay);
+        Daily[d_count].Dt = iso_to_unix(dateBuf);
         Daily[d_count].Timezone = tzOffset;
         Daily[d_count].lat = settings.latitude;
         Daily[d_count].lon = settings.longitude;
@@ -2365,12 +2555,12 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
         Daily[d_count].Rainfall = dayRain;
         Daily[d_count].Snowfall = daySnow;
         Daily[d_count].Precipitation = dayRain + daySnow;
-        Daily[d_count].Icon = dayIcon;
-        Daily[d_count].Description = dayDesc;
+        strlcpy(Daily[d_count].Icon, dayIcon, sizeof(Daily[d_count].Icon));
+        strlcpy(Daily[d_count].Description, dayDesc, sizeof(Daily[d_count].Description));
         if (print) {
-            DEBUG("Day " + String(d_count) + ": " + currentDay);
-            DEBUG("  High: " + String(dayHigh) + " Low: " + String(dayLow) + " Precip: " + String(dayRain + daySnow));
-            DEBUG("  Icon: " + dayIcon);
+            DEBUG("Day ", d_count, ": ", currentDay);
+            DEBUG("  High: ", dayHigh, " Low: ", dayLow, " Precip: ", dayRain + daySnow);
+            DEBUG("  Icon: ", dayIcon);
         }
         d_count++;
     }
@@ -2682,18 +2872,18 @@ class WeatherApiStreamDecoder {
         pressure_trend = WxForecast[0].Pressure - WxForecast[1].Pressure;
       }
       pressure_trend = ((int)(pressure_trend * 10)) / 10.0f;
-      cur.Trend = "=";
-      if (pressure_trend > 0) cur.Trend = "+";
-      if (pressure_trend < 0) cur.Trend = "-";
-      if (pressure_trend == 0) cur.Trend = "0";
+      strlcpy(cur.Trend, "=", sizeof(cur.Trend));
+      if (pressure_trend > 0) strlcpy(cur.Trend, "+", sizeof(cur.Trend));
+      if (pressure_trend < 0) strlcpy(cur.Trend, "-", sizeof(cur.Trend));
+      if (pressure_trend == 0) strlcpy(cur.Trend, "0", sizeof(cur.Trend));
 
       if (_print) {
-        DEBUG(SIMBOL_INFO, "[WEATHERAPI] Timezone: ", String(cur.Timezone));
+        DEBUG(SIMBOL_INFO, "[WEATHERAPI] Timezone: ", cur.Timezone);
         DEBUG(SIMBOL_INFO, "[WEATHERAPI] Dt: ", ConvertUnixTime(cur.Dt));
         DEBUG(SIMBOL_INFO, "[WEATHERAPI] Temp: ", cur.Temperature, "°C");
         DEBUG(SIMBOL_INFO, "[WEATHERAPI] Icon: ", cur.Icon);
-        DEBUG(SIMBOL_INFO, "[WEATHERAPI] Hourly: ", String(_h_count));
-        DEBUG(SIMBOL_INFO, "[WEATHERAPI] Daily: ", String(_d_count));
+        DEBUG(SIMBOL_INFO, "[WEATHERAPI] Hourly: ", _h_count);
+        DEBUG(SIMBOL_INFO, "[WEATHERAPI] Daily: ", _d_count);
       }
 
       if (_print) DEBUG(SIMBOL_WAR, "[WEATHERAPI][Decode] Done");
@@ -3395,9 +3585,9 @@ class WeatherApiStreamDecoder {
         Forecast_record_type& cur = WxConditions[0];
         cur.PoP = (_curCr > _curCs ? _curCr : _curCs) / 100.0f;
         char icon[4];
-        WeatherApiConditionToIcon(_condCode, cur.Description.c_str(), _condIconMode,
+        WeatherApiConditionToIcon(_condCode, cur.Description, _condIconMode,
                                   _curIsDay, icon);
-        cur.Icon = icon;
+        strlcpy(cur.Icon, icon, sizeof(cur.Icon));
         cur.IsDay = (icon[2] == 'd');
         _currentDone = true;
       } else if (f.ctx == CTX_HOUR_ITEM) {
@@ -3407,9 +3597,9 @@ class WeatherApiStreamDecoder {
         if (!(_hourSeen & HOUR_BIT_FEELS)) rec.FeelsLike = rec.Temperature;
         rec.PoP = (_hourCr > _hourCs ? _hourCr : _hourCs) / 100.0f;
         char icon[4];
-        WeatherApiConditionToIcon(_condCode, rec.Description.c_str(), _condIconMode,
+        WeatherApiConditionToIcon(_condCode, rec.Description, _condIconMode,
                                   _hourIsDay, icon);
-        rec.Icon = icon;
+        strlcpy(rec.Icon, icon, sizeof(rec.Icon));
         rec.IsDay = (icon[2] == 'd');
         if (_hourIndex + 1 > _h_count) _h_count = _hourIndex + 1;
       } else if (f.ctx == CTX_DAY) {
@@ -3420,9 +3610,9 @@ class WeatherApiStreamDecoder {
         Forecast_record_type& rec = Daily[_dayIndex];
         rec.PoP = (_dayCr > _dayCs ? _dayCr : _dayCs) / 100.0f;
         char icon[4];
-        WeatherApiConditionToIcon(_condCode, rec.Description.c_str(), _condIconMode,
+        WeatherApiConditionToIcon(_condCode, rec.Description, _condIconMode,
                                   true, icon);
-        rec.Icon = icon;
+        strlcpy(rec.Icon, icon, sizeof(rec.Icon));
         rec.IsDay = (icon[2] == 'd');
         _dayObjDone = true;
       } else if (f.ctx == CTX_DAY_ITEM) {
@@ -3704,13 +3894,13 @@ class WeatherApiStreamDecoder {
           if (!isStr) break;
           switch (_frames[_depth - 1].ctx) {
             case CTX_CURRENT_CONDITION:
-              WxConditions[0].Description = s;
+              strlcpy(WxConditions[0].Description, s, sizeof(WxConditions[0].Description));
               break;
             case CTX_HOUR_CONDITION:
-              WxForecast[_hourIndex].Description = s;
+              strlcpy(WxForecast[_hourIndex].Description, s, sizeof(WxForecast[_hourIndex].Description));
               break;
             case CTX_DAY_CONDITION:
-              Daily[_dayIndex].Description = s;
+              strlcpy(Daily[_dayIndex].Description, s, sizeof(Daily[_dayIndex].Description));
               break;
             default:
               break;
@@ -4026,7 +4216,7 @@ bool ReceiveWeatherApiWeather(WiFiClient& client, bool print, int16_t& errCode, 
     }
 
     client.stop();
-    HTTPClient http;
+    BoundedHTTPClient http;
     http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
 
     char url[256];
@@ -4048,11 +4238,12 @@ bool ReceiveWeatherApiWeather(WiFiClient& client, bool print, int16_t& errCode, 
     http.setTimeout(20000);
 
     if (print) {
-        DEBUG(SIMBOL_INFO, "[WEATHERAPI] lat: ", String(settings.latitude));
-        DEBUG(SIMBOL_INFO, "[WEATHERAPI] lon: ", String(settings.longitude));
+        DEBUG(SIMBOL_INFO, "[WEATHERAPI] lat: ", settings.latitude);
+        DEBUG(SIMBOL_INFO, "[WEATHERAPI] lon: ", settings.longitude);
     }
 
     int httpCode = http.GET();
+    printHeap("[WEATHERAPI] HTTP-ответ получен");
     if (httpCode <= 0) {
         errCode = (int16_t)httpCode;
         errStr = http.errorToString(httpCode);
@@ -4060,7 +4251,7 @@ bool ReceiveWeatherApiWeather(WiFiClient& client, bool print, int16_t& errCode, 
         DEBUG(SIMBOL_ERR, "[WEATHERAPI] HTTP GET failed code=", httpCode, "");
         DEBUG(SIMBOL_ERR, "[WEATHERAPI] HTTP GET error: ", http.errorToString(httpCode));
         DEBUG(SIMBOL_ERR, "[WEATHERAPI] WiFi status: ", WiFi.status());
-        DEBUG(SIMBOL_ERR, "[WEATHERAPI] RSSI: ", String(WiFi.RSSI()));
+        DEBUG(SIMBOL_ERR, "[WEATHERAPI] RSSI: ", WiFi.RSSI());
         http.end();
         client.stop();
         return false;
@@ -4081,7 +4272,7 @@ bool ReceiveWeatherApiWeather(WiFiClient& client, bool print, int16_t& errCode, 
         DEBUG(SIMBOL_ERR, "[WEATHERAPI] HTTP error code=", httpCode, "");
         DEBUG(SIMBOL_ERR, "[WEATHERAPI] HTTP error text: ", httpErr);
         DEBUG(SIMBOL_ERR, "[WEATHERAPI] WiFi status: ", WiFi.status());
-        DEBUG(SIMBOL_ERR, "[WEATHERAPI] RSSI: ", String(WiFi.RSSI()));
+        DEBUG(SIMBOL_ERR, "[WEATHERAPI] RSSI: ", WiFi.RSSI());
         if (!errDecoder.hasApiError()) {
             errCode = (int16_t)httpCode;
             errStr = "WeatherAPI HTTP ";
@@ -4097,6 +4288,7 @@ bool ReceiveWeatherApiWeather(WiFiClient& client, bool print, int16_t& errCode, 
 
     // Тело ответа разбирается по мере чтения напрямую в глобальные структуры:
     // без weather_payload, без GSON DOM и без копии всего ответа в куче.
+    clearWeatherData();
     WeatherApiStreamDecoder decoder(print, errCode, errStr);
     WeatherApiDecodeSink sink(decoder);
     int bodyTotal = http.writeToStream(&sink);
@@ -4104,6 +4296,7 @@ bool ReceiveWeatherApiWeather(WiFiClient& client, bool print, int16_t& errCode, 
     // Закрываем HTTPS/TLS до финализации и любых String/Debug.
     http.end();
     client.stop();
+    printHeap("[WEATHERAPI] соединение закрыто");
     String streamErr = (bodyTotal <= 0) ? http.errorToString(bodyTotal) : String("");
 
     if (bodyTotal <= 0 || sink.failed() || decoder.failed()) {
@@ -4119,279 +4312,14 @@ bool ReceiveWeatherApiWeather(WiFiClient& client, bool print, int16_t& errCode, 
         return false;
     }
 
-    printHeap("[WEATHERAPI] ответ получен");
     if (print) DEBUG(SIMBOL_INFO, "[WEATHERAPI] Payload size: ", decoder.bytesReceived(), " bytes");
 
     bool ok = decoder.finish();
+    printHeap("[WEATHERAPI] после разбора JSON");
     if (!ok) DEBUG(SIMBOL_ERR, "[WEATHERAPI] Decode failed: ", errStr);
     return ok;
 }
 
-
-// -----------------------------------------------------------------------------------------
-// Потоковый приём gzip-ответа (Content-Encoding: gzip).
-// Visual Crossing отдаёт gzip даже для анонимных запросов, поэтому декодируем
-// сжатый поток по мере чтения через ROM-функции miniz (tinfl_decompress).
-class GzipStreamSink : public Stream {
-   public:
-    explicit GzipStreamSink(Stream& out) : _out(out) {
-      _decomp = (tinfl_decompressor*)malloc(sizeof(tinfl_decompressor));
-      _dict = (uint8_t*)malloc(TINFL_LZ_DICT_SIZE);
-      if (!_decomp || !_dict) {
-        setError("Visual Crossing: недостаточно памяти для gzip");
-        return;
-      }
-      tinfl_init(_decomp);
-      _state = ST_FIXED;
-      _hdrCrc = MZ_CRC32_INIT;
-      _crc = MZ_CRC32_INIT;
-    }
-    ~GzipStreamSink() { release(); }
-
-    GzipStreamSink(const GzipStreamSink&) = delete;
-    GzipStreamSink& operator=(const GzipStreamSink&) = delete;
-
-    int available() override { return 0; }
-    int read() override { return -1; }
-    int peek() override { return -1; }
-    void flush() override {}
-
-    size_t write(uint8_t b) override { return write(&b, 1); }
-
-    size_t write(const uint8_t* data, size_t size) override {
-      if (_failed) return 0;
-      if (!size) return 0;
-      if (!data) {
-        setError("gzip: пустые входные данные");
-        return 0;
-      }
-      size_t off = 0;
-      while (off < size && !_failed) {
-        uint8_t b = data[off];
-        switch (_state) {
-          case ST_FIXED:
-            _hdr[_hdrLen++] = b;
-            _hdrCrc = (uint32_t)mz_crc32(_hdrCrc, &b, 1);
-            if (_hdrLen == sizeof(_hdr)) finishFixedHeader();
-            off++;
-            break;
-          case ST_XLEN_LO:
-            _xlenLo = b;
-            _hdrCrc = (uint32_t)mz_crc32(_hdrCrc, &b, 1);
-            _state = ST_XLEN_HI;
-            off++;
-            break;
-          case ST_XLEN_HI:
-            _extraLeft = (uint16_t)(_xlenLo | ((uint16_t)b << 8));
-            _hdrCrc = (uint32_t)mz_crc32(_hdrCrc, &b, 1);
-            off++;
-            if (_extraLeft) _state = ST_EXTRA;
-            else nextAfterExtra();
-            break;
-          case ST_EXTRA: {
-            size_t take = size - off;
-            if (take > _extraLeft) take = _extraLeft;
-            _hdrCrc = (uint32_t)mz_crc32(_hdrCrc, data + off, take);
-            off += take;
-            _extraLeft -= (uint16_t)take;
-            if (!_extraLeft) nextAfterExtra();
-            break;
-          }
-          case ST_NAME:
-          case ST_COMMENT:
-            _hdrCrc = (uint32_t)mz_crc32(_hdrCrc, &b, 1);
-            off++;
-            if (b == 0) {
-              if (_state == ST_NAME) nextAfterName();
-              else nextAfterComment();
-            }
-            break;
-          case ST_HCRC_LO:
-            _hcrcLo = b;
-            _state = ST_HCRC_HI;
-            off++;
-            break;
-          case ST_HCRC_HI: {
-            uint16_t got = (uint16_t)(_hcrcLo | ((uint16_t)b << 8));
-            if (got != (uint16_t)(_hdrCrc & 0xFFFFu)) {
-              setError("gzip: неверная контрольная сумма заголовка");
-              return 0;
-            }
-            _state = ST_BODY;
-            off++;
-            break;
-          }
-          case ST_BODY:
-            processBody(data, off, size);
-            break;
-          case ST_TRAILER:
-            _trailer[_trailerLen++] = b;
-            off++;
-            if (_trailerLen == sizeof(_trailer)) finishTrailer();
-            break;
-          case ST_DONE:
-            setError("gzip: лишние данные после конца потока");
-            return 0;
-          default:
-            return 0;
-        }
-      }
-      return _failed ? 0 : size;
-    }
-
-    bool finish() {
-      if (!_failed && _state != ST_DONE) {
-        if (_state == ST_TRAILER) setError("gzip: обрыв трейлера");
-        else if (_state == ST_BODY) setError("gzip: обрыв сжатого потока");
-        else setError("gzip: неполный заголовок");
-      }
-      return !_failed && _state == ST_DONE;
-    }
-
-    bool failed() const { return _failed; }
-    const char* errorText() const { return _errorMsg; }
-
-   private:
-    enum : uint8_t {
-      ST_FIXED = 0,
-      ST_XLEN_LO,
-      ST_XLEN_HI,
-      ST_EXTRA,
-      ST_NAME,
-      ST_COMMENT,
-      ST_HCRC_LO,
-      ST_HCRC_HI,
-      ST_BODY,
-      ST_TRAILER,
-      ST_DONE,
-      ST_FAILED
-    };
-
-    void release() {
-      if (_decomp) {
-        free(_decomp);
-        _decomp = nullptr;
-      }
-      if (_dict) {
-        free(_dict);
-        _dict = nullptr;
-      }
-    }
-
-    void setError(const char* msg) {
-      if (!_failed) {
-        _failed = true;
-        _errorMsg = msg;
-      }
-      _state = ST_FAILED;
-    }
-
-    void nextAfterExtra() {
-      if (_flags & 0x08) _state = ST_NAME;
-      else nextAfterName();
-    }
-    void nextAfterName() {
-      if (_flags & 0x10) _state = ST_COMMENT;
-      else nextAfterComment();
-    }
-    void nextAfterComment() {
-      if (_flags & 0x02) _state = ST_HCRC_LO;
-      else _state = ST_BODY;
-    }
-
-    void finishFixedHeader() {
-      if (_hdr[0] != 0x1F || _hdr[1] != 0x8B) {
-        setError("gzip: неверная сигнатура");
-        return;
-      }
-      if (_hdr[2] != 0x08) {
-        setError("gzip: неподдерживаемый метод сжатия");
-        return;
-      }
-      if (_hdr[3] & 0xE0) {
-        setError("gzip: зарезервированные флаги");
-        return;
-      }
-      _flags = _hdr[3];
-      if (_flags & 0x04) _state = ST_XLEN_LO;
-      else if (_flags & 0x08) _state = ST_NAME;
-      else if (_flags & 0x10) _state = ST_COMMENT;
-      else if (_flags & 0x02) _state = ST_HCRC_LO;
-      else _state = ST_BODY;
-    }
-
-    void processBody(const uint8_t* data, size_t& off, size_t size) {
-      while (off < size && _state == ST_BODY && !_failed) {
-        size_t availIn = size - off;
-        size_t outBytes = TINFL_LZ_DICT_SIZE - _dictOfs;
-        tinfl_status st = tinfl_decompress(_decomp, data + off, &availIn, _dict,
-                                           _dict + _dictOfs, &outBytes,
-                                           TINFL_FLAG_HAS_MORE_INPUT);
-        off += availIn;
-        if (outBytes > 0) {
-          uint8_t* outPtr = _dict + _dictOfs;
-          _crc = (uint32_t)mz_crc32(_crc, outPtr, outBytes);
-          _totalOut += (uint32_t)outBytes;
-          if (_out.write(outPtr, outBytes) != outBytes) {
-            setError("Visual Crossing: ошибка приёма данных");
-            return;
-          }
-          _dictOfs = (_dictOfs + outBytes) & (TINFL_LZ_DICT_SIZE - 1);
-        }
-        if (st < 0) {
-          setError("gzip: ошибка распаковки");
-          return;
-        }
-        if (st == TINFL_STATUS_DONE) {
-          _state = ST_TRAILER;
-          _trailerLen = 0;
-          return;
-        }
-        if (st == TINFL_STATUS_NEEDS_MORE_INPUT) return;
-        if (availIn == 0 && outBytes == 0) {
-          setError("gzip: нет прогресса распаковки");
-          return;
-        }
-      }
-    }
-
-    void finishTrailer() {
-      uint32_t crc = (uint32_t)_trailer[0] | ((uint32_t)_trailer[1] << 8) |
-                     ((uint32_t)_trailer[2] << 16) | ((uint32_t)_trailer[3] << 24);
-      uint32_t isize = (uint32_t)_trailer[4] | ((uint32_t)_trailer[5] << 8) |
-                       ((uint32_t)_trailer[6] << 16) | ((uint32_t)_trailer[7] << 24);
-      if (crc != _crc) {
-        setError("gzip: ошибка CRC");
-        return;
-      }
-      if (isize != _totalOut) {
-        setError("gzip: неверный размер данных");
-        return;
-      }
-      _state = ST_DONE;
-    }
-
-    Stream& _out;
-    tinfl_decompressor* _decomp = nullptr;
-    uint8_t* _dict = nullptr;
-    uint8_t _state = ST_FAILED;
-    bool _failed = false;
-    const char* _errorMsg = nullptr;
-
-    uint8_t _hdr[10];
-    uint8_t _hdrLen = 0;
-    uint32_t _hdrCrc = 0;
-    uint8_t _flags = 0;
-    uint8_t _xlenLo = 0;
-    uint16_t _extraLeft = 0;
-    uint8_t _hcrcLo = 0;
-
-    uint32_t _dictOfs = 0;
-    uint32_t _crc = 0;
-    uint32_t _totalOut = 0;
-    uint8_t _trailer[8];
-    uint8_t _trailerLen = 0;
-};
 
 // -----------------------------------------------------------------------------------------
 // Visual Crossing: общие вспомогательные функции.
@@ -4517,8 +4445,10 @@ static void VisualCrossingBuildIcon(uint8_t base, uint8_t variant, int localHour
 // Ответ разбирается по мере чтения в WxConditions/WxForecast/Daily без DOM/GSON.
 class VisualCrossingStreamDecoder {
    public:
-    VisualCrossingStreamDecoder(bool print, int16_t& errCode, String& errStr)
-        : _print(print), _errCode(errCode), _errStr(errStr) {
+    VisualCrossingStreamDecoder(bool print, int16_t& errCode, String& errStr,
+                                bool clearHourly = true, bool requireHours = true)
+        : _print(print), _errCode(errCode), _errStr(errStr),
+          _clearHourly(clearHourly), _requireHours(requireHours) {
       memset(_frames, 0, sizeof(_frames));
       _locLat = settings.latitude;
       _locLon = settings.longitude;
@@ -4562,7 +4492,7 @@ class VisualCrossingStreamDecoder {
           fail("Visual Crossing: отсутствует currentConditions");
         else if (!_sawDays || _d_count == 0)
           fail("Visual Crossing: отсутствует прогноз days");
-        else if (!_sawHourArray || _hoursTotal == 0 || _h_count == 0)
+        else if (_requireHours && (!_sawHourArray || _hoursTotal == 0 || _h_count == 0))
           fail("Visual Crossing: отсутствует почасовой прогноз");
       }
 
@@ -4596,7 +4526,7 @@ class VisualCrossingStreamDecoder {
       int curLocalHour = VisualCrossingPseudoHour(curDt);
       char icon[4];
       VisualCrossingBuildIcon(_curBase, _curVariant, curLocalHour, false, icon);
-      cur.Icon = icon;
+      strlcpy(cur.Icon, icon, sizeof(cur.Icon));
       cur.IsDay = (icon[2] == 'd');
 
       cur.Sunrise = _curSunrise[0] ? VisualCrossingParseHmsOnPseudoDate(curDt, _curSunrise) : 0;
@@ -4619,10 +4549,12 @@ class VisualCrossingStreamDecoder {
         rec.Dt = dt;
         int hour = (_hourTimeSec[i] >= 0) ? (_hourTimeSec[i] / 3600) : VisualCrossingPseudoHour(dt);
         VisualCrossingBuildIcon(_hourBase[i], _hourVariant[i], hour, false, icon);
-        rec.Icon = icon;
+        strlcpy(rec.Icon, icon, sizeof(rec.Icon));
         rec.IsDay = (icon[2] == 'd');
       }
-      for (int i = _h_count; i < max_readings; i++) SevenTimerClearRecord(WxForecast[i]);
+      if (_clearHourly) {
+        for (int i = _h_count; i < max_readings; i++) SevenTimerClearRecord(WxForecast[i]);
+      }
 
       for (int i = 0; i < _d_count; i++) {
         Forecast_record_type& rec = Daily[i];
@@ -4632,20 +4564,21 @@ class VisualCrossingStreamDecoder {
       }
       for (int i = _d_count; i < max_dayly_readings; i++) SevenTimerClearRecord(Daily[i]);
 
+      // Почасовой прогноз сохраняется между первым и вторым запросами.
       float pressure_trend = 0.0f;
-      if (_h_count >= 3 && WxForecast[2].Dt != 0) {
-        pressure_trend = WxForecast[0].Pressure - WxForecast[2].Pressure;
-      } else if (_h_count >= 2 && WxForecast[1].Dt != 0) {
-        pressure_trend = WxForecast[0].Pressure - WxForecast[1].Pressure;
+      if (WxForecast[2].Dt != 0) {
+        pressure_trend = cur.Pressure - WxForecast[2].Pressure;
+      } else if (WxForecast[1].Dt != 0) {
+        pressure_trend = cur.Pressure - WxForecast[1].Pressure;
       }
       pressure_trend = ((int)(pressure_trend * 10)) / 10.0f;
-      cur.Trend = "=";
-      if (pressure_trend > 0) cur.Trend = "+";
-      if (pressure_trend < 0) cur.Trend = "-";
-      if (pressure_trend == 0) cur.Trend = "0";
+      strlcpy(cur.Trend, "=", sizeof(cur.Trend));
+      if (pressure_trend > 0) strlcpy(cur.Trend, "+", sizeof(cur.Trend));
+      if (pressure_trend < 0) strlcpy(cur.Trend, "-", sizeof(cur.Trend));
+      if (pressure_trend == 0) strlcpy(cur.Trend, "0", sizeof(cur.Trend));
 
       if (_print) {
-        DEBUG(SIMBOL_INFO, "[VISUALCROSSING] Timezone: ", String(cur.Timezone));
+        DEBUG(SIMBOL_INFO, "[VISUALCROSSING] Timezone: ", cur.Timezone);
         DEBUG(SIMBOL_INFO, "[VISUALCROSSING] Dt: ", ConvertUnixTime(cur.Dt));
         DEBUG(SIMBOL_INFO, "[VISUALCROSSING] Temp: ", cur.Temperature, "°C");
         DEBUG(SIMBOL_INFO, "[VISUALCROSSING] Icon: ", cur.Icon);
@@ -4793,6 +4726,8 @@ class VisualCrossingStreamDecoder {
     bool _print;
     int16_t& _errCode;
     String& _errStr;
+    bool _clearHourly;
+    bool _requireHours;
 
     bool _finished = false;
     bool _result = false;
@@ -5283,7 +5218,7 @@ class VisualCrossingStreamDecoder {
         Forecast_record_type& cur = WxConditions[0];
         if (!(_curSeen & CUR_BIT_FEELS)) cur.FeelsLike = cur.Temperature;
         cur.PoP = VisualCrossingPercentToRatio(_curPop);
-        VisualCrossingParseIconKind(_curIconRaw, cur.Description.c_str(), _curBase, _curVariant);
+        VisualCrossingParseIconKind(_curIconRaw, cur.Description, _curBase, _curVariant);
         _currentDone = true;
       } else if (f.ctx == CTX_HOUR_ITEM) {
         if (!(_hourSeen & HOUR_BIT_TEMP))
@@ -5296,7 +5231,7 @@ class VisualCrossingStreamDecoder {
         if (!(_hourSeen & HOUR_BIT_FEELS)) rec.FeelsLike = rec.Temperature;
         rec.PoP = VisualCrossingPercentToRatio(_hourPop);
         uint8_t base = 0, variant = 0;
-        VisualCrossingParseIconKind(_hourIconRaw, rec.Description.c_str(), base, variant);
+        VisualCrossingParseIconKind(_hourIconRaw, rec.Description, base, variant);
         _hourBase[_hourIndex] = base;
         _hourVariant[_hourIndex] = variant;
         _hourEpochArr[_hourIndex] = _hourEpoch;
@@ -5311,9 +5246,9 @@ class VisualCrossingStreamDecoder {
         Forecast_record_type& rec = Daily[_dayIndex];
         rec.PoP = VisualCrossingPercentToRatio(_dayPop);
         char icon[4];
-        VisualCrossingBuildIcon(VisualCrossingIconBase(_dayIconRaw, rec.Description.c_str()),
+        VisualCrossingBuildIcon(VisualCrossingIconBase(_dayIconRaw, rec.Description),
                                 VisualCrossingIconVariant(_dayIconRaw), 12, true, icon);
-        rec.Icon = icon;
+        strlcpy(rec.Icon, icon, sizeof(rec.Icon));
         rec.IsDay = true;
         if (_daySunrise[0]) rec.Sunrise = VisualCrossingParseHmsOnPseudoDate(rec.Dt, _daySunrise);
         if (_daySunset[0]) rec.Sunset = VisualCrossingParseHmsOnPseudoDate(rec.Dt, _daySunset);
@@ -5359,6 +5294,8 @@ class VisualCrossingStreamDecoder {
         ctx = _pendingContainer;
         if (ctx != CTX_DAYS && ctx != CTX_DAY_HOURS && ctx != CTX_SKIP)
           return fail("Visual Crossing: неожиданный массив");
+        // Во втором запросе почасовые массивы не разбираем и не очищаем WxForecast.
+        if (ctx == CTX_DAY_HOURS && !_clearHourly) ctx = CTX_SKIP;
         _pendingScalar = TGT_SKIP;
         _pendingContainer = CTX_SKIP;
       } else {
@@ -5394,7 +5331,7 @@ class VisualCrossingStreamDecoder {
         _daysTotal = f.index;
       } else if (f.ctx == CTX_DAY_HOURS) {
         _hoursTotal = f.index;
-        if (_hoursTotal == 0) return fail("Visual Crossing: отсутствует почасовой прогноз");
+        if (_requireHours && _hoursTotal == 0) return fail("Visual Crossing: отсутствует почасовой прогноз");
       }
 
       if (_depth == 0) {
@@ -5641,7 +5578,7 @@ class VisualCrossingStreamDecoder {
           break;
         case TGT_CUR_CONDITIONS:
           if (isStr) {
-            WxConditions[0].Description = str;
+            strlcpy(WxConditions[0].Description, str, sizeof(WxConditions[0].Description));
             if (str[0]) _curCondAny = true;
           }
           break;
@@ -5718,7 +5655,7 @@ class VisualCrossingStreamDecoder {
           break;
         case TGT_DAY_CONDITIONS:
           if (isStr) {
-            Daily[_dayIndex].Description = str;
+            strlcpy(Daily[_dayIndex].Description, str, sizeof(Daily[_dayIndex].Description));
             if (str[0]) _dayCondAny = true;
           }
           break;
@@ -5794,7 +5731,7 @@ class VisualCrossingStreamDecoder {
           break;
         case TGT_HOUR_CONDITIONS:
           if (isStr) {
-            WxForecast[_hourIndex].Description = str;
+            strlcpy(WxForecast[_hourIndex].Description, str, sizeof(WxForecast[_hourIndex].Description));
             if (str[0]) _hourCondAny = true;
           }
           break;
@@ -5941,232 +5878,192 @@ static bool VisualCrossingAppendKeyToUrl(char* url, size_t urlCap, const char* k
 bool ReceiveVisualCrossingWeather(WiFiClient& client, bool print, int16_t& errCode, String& errStr) {
   errCode = 0;
   errStr = "";
+  (void)client;  // Сигнатура оставлена для совместимости с общим интерфейсом источников.
+
   printHeap("[VISUALCROSSING] запрос");
   if (print) DEBUG(SIMBOL_WAR, "[VISUALCROSSING][Receive] FreeHeap before request: ", ESP.getFreeHeap(), " bytes");
 
   bool useKey = settings.use_visualcrossing_api_key;
-  char keyBuf[40];
-  keyBuf[0] = '\0';
+  char keyBuf[40] = {0};
   if (useKey) {
     VisualCrossingCopyKey(keyBuf, sizeof(keyBuf), settings.visualcrossing_api_key);
     if (!keyBuf[0]) {
       errCode = 401;
       errStr = "Visual Crossing API key не задан";
       DEBUG(SIMBOL_ERR, "[VISUALCROSSING] API key не задан");
-      
       return false;
     }
   }
 
-  char url[512];
-  int n = snprintf(url, sizeof(url),
-                   "https://weather.visualcrossing.com/VisualCrossingWebServices/rest/services/timeline/"
-                   "%.5f,%.5f/today/next6days?unitGroup=metric&include=current,hours,days"
-                   "&elements=datetime,datetimeEpoch,temp,feelslike,tempmax,tempmin,dew,humidity,"
-                   "precip,precipprob,snow,windspeed,winddir,pressure,visibility,cloudcover,uvindex,"
-                   "conditions,icon,sunrise,sunset,hours&contentType=json",
-                   settings.latitude, settings.longitude);
-  if (n < 0 || n >= (int)sizeof(url)) {
-    errCode = -1;
-    errStr = "Visual Crossing: слишком длинный URL";
-    
-    return false;
-  }
-  if (useKey && !VisualCrossingAppendKeyToUrl(url, sizeof(url), keyBuf)) {
-    errCode = -1;
-    errStr = "Visual Crossing: слишком длинный API key";
-    
-    return false;
-  }
+  static const char elements[] =
+      "datetime,datetimeEpoch,temp,feelslike,tempmax,tempmin,dew,humidity,"
+      "precip,precipprob,snow,windspeed,winddir,pressure,visibility,cloudcover,uvindex,"
+      "conditions,icon,sunrise,sunset";
 
-  client.stop();
-  HTTPClient http;
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  // Каждый запрос разбирается потоково. Первый заполняет current + 24 часа,
+  // второй — семь дневных записей, не затрагивая уже заполненный WxForecast.
+  auto performRequest = [&](const char* dateRange, const char* include,
+                            bool clearHourly, bool requireHours) -> bool {
+    char url[768];
+    int n = snprintf(url, sizeof(url),
+                     "https://weather.visualcrossing.com/VisualCrossingWebServices/rest/services/timeline/"
+                     "%.5f,%.5f/%s?unitGroup=metric&include=%s&elements=%s&contentType=json",
+                     settings.latitude, settings.longitude, dateRange, include, elements);
+    if (n < 0 || n >= (int)sizeof(url)) {
+      errCode = -1;
+      errStr = "Visual Crossing: слишком длинный URL";
+      return false;
+    }
+    if (useKey && !VisualCrossingAppendKeyToUrl(url, sizeof(url), keyBuf)) {
+      errCode = -1;
+      errStr = "Visual Crossing: слишком длинный API key";
+      return false;
+    }
 
-  if (!http.begin(url)) {
-    errCode = -1;
-    errStr = "Visual Crossing: ошибка HTTP begin";
-    DEBUG(SIMBOL_ERR, "[VISUALCROSSING] HTTP begin failed");
-    
-    return false;
-  }
-  static const char userAgent[] = NETWORK_NAME " https://github.com/TonTon-Macout/GLUONiCA-WS";
-  http.setUserAgent(userAgent);
-  http.addHeader("Accept", "application/json");
-  http.setAcceptEncoding("gzip");
-  static const char* headerKeys[] = {"Content-Encoding"};
-  http.collectHeaders(headerKeys, 1);
-  http.setConnectTimeout(15000);
-  http.setTimeout(20000);
+    WiFiClientSecure secureClient;
+    secureClient.setInsecure();
+    secureClient.setTimeout(20000);
 
-  if (print) {
-    DEBUG(SIMBOL_INFO, "[VISUALCROSSING] lat: ", String(settings.latitude));
-    DEBUG(SIMBOL_INFO, "[VISUALCROSSING] lon: ", String(settings.longitude));
-    DEBUG(SIMBOL_INFO, "[VISUALCROSSING] useKey: ", useKey ? "yes" : "no");
-  }
+    BoundedHTTPClient http;
+    http.setReuse(false);
+    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    http.setConnectTimeout(15000);
+    http.setTimeout(20000);
 
-  int httpCode = http.GET();
-  if (httpCode <= 0) {
-    errCode = (int16_t)httpCode;
-    errStr = http.errorToString(httpCode);
-    if (!errStr.length()) errStr = "Visual Crossing: ошибка соединения";
-    DEBUG(SIMBOL_ERR, "[VISUALCROSSING] HTTP GET failed code=", httpCode, "");
-    DEBUG(SIMBOL_ERR, "[VISUALCROSSING] HTTP GET error: ", http.errorToString(httpCode));
-    DEBUG(SIMBOL_ERR, "[VISUALCROSSING] WiFi status: ", WiFi.status());
-    DEBUG(SIMBOL_ERR, "[VISUALCROSSING] RSSI: ", String(WiFi.RSSI()));
-    http.end();
-    client.stop();
-    
-    return false;
-  }
+    if (print) {
+      DEBUG(SIMBOL_INFO, "[VISUALCROSSING] URL range: ", dateRange);
+      DEBUG(SIMBOL_INFO, "[VISUALCROSSING] include: ", include);
+      DEBUG(SIMBOL_INFO, "[VISUALCROSSING] FreeHeap before HTTPS: ", ESP.getFreeHeap());
+    }
 
-  String contentEncoding = http.header("Content-Encoding");
-  contentEncoding.trim();
-  contentEncoding.toLowerCase();
-  bool isGzip = (contentEncoding.indexOf("gzip") >= 0);
-  bool isIdentity = (contentEncoding.length() == 0 || contentEncoding == "identity");
+    if (!http.begin(secureClient, url)) {
+      errCode = -1;
+      errStr = "Visual Crossing: ошибка HTTPS begin";
+      DEBUG(SIMBOL_ERR, "[VISUALCROSSING] HTTP begin failed");
+      http.end();
+      secureClient.stop();
+      return false;
+    }
 
-  if (httpCode != HTTP_CODE_OK) {
-    errCode = (int16_t)httpCode;
-    errStr = "";
-    VisualCrossingErrorSink errBody;
-    int streamed = 0;
-    String gzipErr = "";
-    if (isGzip) {
-      GzipStreamSink gz(errBody);
-      if (!gz.failed()) {
-        streamed = http.writeToStream(&gz);
-        if (streamed > 0 && !gz.finish()) {
-          if (gz.errorText()) gzipErr = gz.errorText();
-          streamed = -1;
-        }
-      } else if (gz.errorText()) {
-        gzipErr = gz.errorText();
-        streamed = -1;
+    static const char userAgent[] = NETWORK_NAME " https://github.com/TonTon-Macout/GLUONiCA-WS";
+    http.setUserAgent(userAgent);
+    http.addHeader("Accept", "application/json");
+    http.addHeader("Accept-Encoding", "identity");
+
+    DEBUG(SIMBOL_INFO, "[VISUALCROSSING] Начало HTTPS GET");
+    int httpCode = http.GET();
+    printHeap("[VISUALCROSSING] HTTP-ответ получен");
+
+    if (httpCode <= 0) {
+      String httpError = http.errorToString(httpCode);
+      errCode = (int16_t)httpCode;
+      errStr = httpError.length() ? httpError : "Visual Crossing: ошибка соединения";
+      DEBUG(SIMBOL_ERR, "[VISUALCROSSING] HTTP GET failed code=", httpCode);
+      DEBUG(SIMBOL_ERR, "[VISUALCROSSING] HTTP GET error: ", errStr);
+      DEBUG(SIMBOL_ERR, "[VISUALCROSSING] WiFi status: ", WiFi.status());
+      DEBUG(SIMBOL_ERR, "[VISUALCROSSING] RSSI: ", WiFi.RSSI());
+      DEBUG(SIMBOL_ERR, "[VISUALCROSSING] FreeHeap: ", ESP.getFreeHeap());
+      DEBUG(SIMBOL_ERR, "[VISUALCROSSING] Largest block: ", ESP.getMaxAllocHeap());
+      http.end();
+      secureClient.stop();
+      printHeap("[VISUALCROSSING] после ошибки соединения");
+      return false;
+    }
+
+    DEBUG(SIMBOL_INFO, "[VISUALCROSSING] HTTP status: ", httpCode);
+    if (httpCode != HTTP_CODE_OK) {
+      errCode = (int16_t)httpCode;
+      VisualCrossingErrorSink errBody;
+      http.writeToStream(&errBody);
+      http.end();
+      secureClient.stop();
+
+      String msg = VisualCrossingExtractErrorMessage(errBody.text());
+      if (msg.length()) errStr = msg;
+      else if (httpCode == 401) errStr = "Visual Crossing: неверный API key (HTTP 401)";
+      else if (httpCode == 429) errStr = "Visual Crossing: превышен лимит запросов (HTTP 429)";
+      else {
+        errStr = "Visual Crossing HTTP ";
+        errStr += httpCode;
       }
-    } else if (isIdentity) {
-      streamed = http.writeToStream(&errBody);
+      DEBUG(SIMBOL_ERR, "[VISUALCROSSING] HTTP error code=", httpCode);
+      if (msg.length()) DEBUG(SIMBOL_ERR, "[VISUALCROSSING] HTTP error text: ", msg);
+      DEBUG(SIMBOL_ERR, "[VISUALCROSSING] ", errStr);
+      return false;
     }
+
+    if (clearHourly) clearWeatherData();
+    VisualCrossingStreamDecoder decoder(print, errCode, errStr, clearHourly, requireHours);
+    VisualCrossingDecodeSink sink(decoder);
+    int bodyTotal = http.writeToStream(&sink);
+    String streamErr = (bodyTotal <= 0) ? http.errorToString(bodyTotal) : String("");
+
     http.end();
-    client.stop();
+    secureClient.stop();
+    printHeap("[VISUALCROSSING] соединение закрыто");
 
-    String msg = VisualCrossingExtractErrorMessage(errBody.text());
-    String httpErr = http.errorToString(httpCode);
-    if (msg.length()) {
-      errStr = msg;
-    } else if (httpCode == 401) {
-      errStr = "Visual Crossing: неверный API key (HTTP 401)";
-    } else if (httpCode == 429) {
-      errStr = "Visual Crossing: превышен лимит запросов (HTTP 429)";
-    } else {
-      errStr = "Visual Crossing HTTP ";
-      errStr += httpCode;
-      if (httpErr.length()) {
-        errStr += ": ";
-        errStr += httpErr;
-      }
-    }
-    DEBUG(SIMBOL_ERR, "[VISUALCROSSING] HTTP error code=", httpCode, "");
-    if (msg.length()) DEBUG(SIMBOL_ERR, "[VISUALCROSSING] HTTP error text: ", msg);
-    if (gzipErr.length()) DEBUG(SIMBOL_ERR, "[VISUALCROSSING] error body gzip: ", gzipErr);
-    DEBUG(SIMBOL_ERR, "[VISUALCROSSING] WiFi status: ", WiFi.status());
-    DEBUG(SIMBOL_ERR, "[VISUALCROSSING] RSSI: ", String(WiFi.RSSI()));
-    if (errStr.length()) DEBUG(SIMBOL_ERR, "[VISUALCROSSING] ", errStr);
-    
-    return false;
-  }
-
-  if (!isGzip && !isIdentity) {
-    errCode = -1;
-    errStr = "Visual Crossing: неподдерживаемая Content-Encoding: ";
-    errStr += contentEncoding;
-    http.end();
-    client.stop();
-    DEBUG(SIMBOL_ERR, "[VISUALCROSSING] ", errStr);
-    
-    return false;
-  }
-
-  VisualCrossingStreamDecoder decoder(print, errCode, errStr);
-  VisualCrossingDecodeSink sink(decoder);
-  int bodyTotal = 0;
-  bool gzipOk = true;
-  const char* gzipErr = nullptr;
-
-  if (isGzip) {
-    GzipStreamSink gz(sink);
-    if (!gz.failed()) {
-      bodyTotal = http.writeToStream(&gz);
-      gzipOk = (bodyTotal > 0) ? gz.finish() : false;
-    } else {
-      gzipOk = false;
-      bodyTotal = -1;
-    }
-    if (!gzipOk && gz.errorText()) gzipErr = gz.errorText();
-  } else {
-    bodyTotal = http.writeToStream(&sink);
-  }
-
-  http.end();
-  client.stop();
-  String streamErr = (bodyTotal <= 0) ? http.errorToString(bodyTotal) : String("");
-
-  if (bodyTotal <= 0 || sink.failed() || decoder.failed() || !gzipOk) {
-    if (!errStr.length()) {
-      errCode = (bodyTotal < 0) ? (int16_t)bodyTotal : -1;
-      if (gzipErr && gzipErr[0]) {
-        errStr = gzipErr;
-      } else {
+    if (bodyTotal <= 0 || sink.failed() || decoder.failed()) {
+      if (!errStr.length()) {
+        errCode = (bodyTotal < 0) ? (int16_t)bodyTotal : -1;
         errStr = "Visual Crossing: ";
         if (streamErr.length()) errStr += streamErr;
         else if (decoder.errorText()) errStr += decoder.errorText();
-        else if (!gzipOk) errStr += "ошибка gzip";
         else errStr += "ответ не прочитан";
       }
+      if (errCode == 0) errCode = -1;
+      DEBUG(SIMBOL_ERR, "[VISUALCROSSING] Stream decode failed: ", errStr);
+      DEBUG(SIMBOL_ERR, "[VISUALCROSSING] HTTP body total: ", bodyTotal, " bytes");
+      return false;
     }
-    if (errCode == 0) errCode = -1;
-    DEBUG(SIMBOL_ERR, "[VISUALCROSSING] Stream decode failed: ", errStr);
-    DEBUG(SIMBOL_ERR, "[VISUALCROSSING] HTTP body total: ", bodyTotal, " bytes");
-    
-    return false;
-  }
 
-  printHeap("[VISUALCROSSING] ответ получен");
-  if (print) DEBUG(SIMBOL_INFO, "[VISUALCROSSING] Payload size: ", decoder.bytesReceived(), " bytes");
+    if (print) DEBUG(SIMBOL_INFO, "[VISUALCROSSING] Payload size: ", decoder.bytesReceived(), " bytes");
+    bool ok = decoder.finish();
+    printHeap("[VISUALCROSSING] после разбора JSON");
+    if (!ok) {
+      if (errCode == 0) errCode = -1;
+      if (!errStr.length()) errStr = "Visual Crossing: ошибка разбора ответа";
+      DEBUG(SIMBOL_ERR, "[VISUALCROSSING] Decode failed: ", errStr);
+      return false;
+    }
+    return true;
+  };
 
-  bool ok = decoder.finish();
-  if (!ok) {
-    if (errCode == 0) errCode = -1;
-    if (!errStr.length()) errStr = "Visual Crossing: ошибка разбора ответа";
-    DEBUG(SIMBOL_ERR, "[VISUALCROSSING] Decode failed: ", errStr);
-    
-  }
-  return ok;
+  // Запрос №1: только сегодняшний день с почасовым массивом (не более 24 записей).
+  DEBUG(SIMBOL_INFO, "[VISUALCROSSING] Запрос 1/2: current + hourly today");
+  if (!performRequest("today", "current,hours,days", true, true)) return false;
+
+  // Запрос №2: семь дней. Почасовые записи сохраняются без очистки и повторного разбора.
+  DEBUG(SIMBOL_INFO, "[VISUALCROSSING] Запрос 2/2: 7-day daily forecast");
+  if (!performRequest("today/next6days", "current,days", false, false)) return false;
+
+  DEBUG(SIMBOL_INFO, "[VISUALCROSSING] Оба запроса успешно обработаны");
+  printHeap("[VISUALCROSSING] завершено");
+  return true;
 }
 
-
 // #########################################################################################
-String IconToEmoji(String icon) {
-  if (icon == "01d") return "☀️";   // ясно день
-  if (icon == "01n") return "🌙";   // ясно ночь
+const char* IconToEmoji(const char* icon) {
+  if (!icon) return "❓";
+  if (strcmp(icon, "01d") == 0) return "☀️";   // ясно день
+  if (strcmp(icon, "01n") == 0) return "🌙";   // ясно ночь
 
-  if (icon == "02d") return "🌤️";  // малооблачно день
-  if (icon == "02n") return "🌤️";  // малооблачно ночь
+  if (strcmp(icon, "02d") == 0) return "🌤️";  // малооблачно день
+  if (strcmp(icon, "02n") == 0) return "🌤️";  // малооблачно ночь
 
-  if (icon == "03d" || icon == "03n") return "⛅"; // переменная облачность
+  if (strcmp(icon, "03d") == 0 || strcmp(icon, "03n") == 0) return "⛅"; // переменная облачность
 
-  if (icon == "04d" || icon == "04n") return "☁️"; // облачно
+  if (strcmp(icon, "04d") == 0 || strcmp(icon, "04n") == 0) return "☁️"; // облачно
 
-  if (icon == "09d" || icon == "09n") return "🌧️"; // дождь
+  if (strcmp(icon, "09d") == 0 || strcmp(icon, "09n") == 0) return "🌧️"; // дождь
 
-  if (icon == "10d") return "🌦️"; // дождь с солнцем
-  if (icon == "10n") return "🌧️"; // дождь ночью
+  if (strcmp(icon, "10d") == 0) return "🌦️"; // дождь с солнцем
+  if (strcmp(icon, "10n") == 0) return "🌧️"; // дождь ночью
 
-  if (icon == "11d" || icon == "11n") return "⛈️"; // гроза
+  if (strcmp(icon, "11d") == 0 || strcmp(icon, "11n") == 0) return "⛈️"; // гроза
 
-  if (icon == "13d" || icon == "13n") return "❄️"; // снег
+  if (strcmp(icon, "13d") == 0 || strcmp(icon, "13n") == 0) return "❄️"; // снег
 
-  if (icon == "50d" || icon == "50n") return "🌫️"; // туман
+  if (strcmp(icon, "50d") == 0 || strcmp(icon, "50n") == 0) return "🌫️"; // туман
 
   return "❓"; // неизвестно
 }
@@ -6193,13 +6090,18 @@ int iso_to_unix(const char* iso) {
 
 // #########################################################################################
 String ConvertUnixTime(int unix_time) {
+  char output[40];
+  ConvertUnixTime(unix_time, output, sizeof(output));
+  return output;
+}
+
+void ConvertUnixTime(int unix_time, char* output, size_t output_size) {
   time_t tm = unix_time;
   struct tm *now_tm = gmtime(&tm);
-  char output[40];
-  strftime(output, sizeof(output), "%H:%M %d/%m/%y", now_tm);
-  
-  
-  return output;
+  if (!output || output_size == 0) return;
+  output[0] = '\0';
+  if (!now_tm) return;
+  strftime(output, output_size, "%H:%M %d/%m/%y", now_tm);
 }
 
 // 13:22:33
