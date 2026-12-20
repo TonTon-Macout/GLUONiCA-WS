@@ -14,6 +14,25 @@ extern const int max_dayly_readings;
 // Plausible Unix timestamp (after 1973) to reject empty or broken dates.
 static inline bool isPlausibleWeatherUnix(int dt) { return dt > 100000000; }
 
+// Прогнозные метки времени в декодерах хранятся как псевдолокальные
+// Unix-времена: UTC-эпоха локальных часов точки. Поэтому границы локальных
+// суток и часов считаем прямо по ним, без обращения к системной TZ.
+static inline int weatherLocalDayIndex(int pseudoLocalDt) {
+  return pseudoLocalDt > 0 ? pseudoLocalDt / 86400 : 0;
+}
+
+static inline int weatherLocalHourStart(int pseudoLocalDt) {
+  return pseudoLocalDt > 0 ? (pseudoLocalDt / 3600) * 3600 : 0;
+}
+
+// Текущий псевдолокальный момент по NTP; если часы ещё не синхронизированы,
+// используем переданное время из ответа API.
+static inline int weatherPseudoLocalNow(int tzOffset, int fallbackPseudoLocal) {
+  uint32_t now = NTP.getUnix();
+  if (now > 100000000UL && now < 2147483647UL) return (int)now + tzOffset;
+  return fallbackPseudoLocal;
+}
+
 // Структуры 
 typedef struct { // For current Day and Day 1, 2, 3, etc
   char Time[32];
@@ -59,6 +78,30 @@ typedef struct {
 Forecast_record_type  WxConditions[1];
 Forecast_record_type  WxForecast[max_readings];
 Forecast_record_type  Daily[max_dayly_readings];
+
+// Сумма осадков по почасовому прогнозу на оставшуюся часть текущих локальных
+// суток: записи текущего локального дня начиная с текущего часа включительно.
+static bool weatherSumRemainingToday(const Forecast_record_type* rows, int count, int nowLocalDt,
+                                     float& precip, float& rain, float& snow) {
+  precip = 0.0f;
+  rain = 0.0f;
+  snow = 0.0f;
+  if (!rows || count <= 0 || !isPlausibleWeatherUnix(nowLocalDt)) return false;
+  const int todayIdx = weatherLocalDayIndex(nowLocalDt);
+  const int cutoff = weatherLocalHourStart(nowLocalDt);
+  bool hasHourly = false;
+  for (int i = 0; i < count; i++) {
+    int dt = rows[i].Dt;
+    if (dt <= 0) continue;
+    hasHourly = true;
+    if (weatherLocalDayIndex(dt) == todayIdx && dt >= cutoff) {
+      precip += rows[i].Precipitation;
+      rain += rows[i].Rainfall;
+      snow += rows[i].Snowfall;
+    }
+  }
+  return hasHourly;
+}
 
 // Прототипы
 String ConvertUnixTime(int unix_time);
@@ -583,12 +626,13 @@ bool DecodeOpenMeteoWeather(const char* payload, size_t length, bool print) {
     WxForecast[r].Dt = 0;
   }
 
-
-
-
-
-
-
+  // Осадки на оставшуюся часть текущих локальных суток: почасовой прогноз
+  // текущего локального дня, начиная с текущего часа включительно.
+  float remainingTodayPrecip = 0.0f;
+  float remainingTodayRain = 0.0f;
+  float remainingTodaySnow = 0.0f;
+  bool hasHourlyRemaining = weatherSumRemainingToday(
+      WxForecast, h_count, curDt, remainingTodayPrecip, remainingTodayRain, remainingTodaySnow);
 
   // DAILY data
   if (print) DEBUG(SIMBOL_WAR, "=== DAILY ==============");
@@ -608,7 +652,13 @@ bool DecodeOpenMeteoWeather(const char* payload, size_t length, bool print) {
     Daily[r].UVI         = doc["daily"]["uv_index_max"][r]       | 0.0f;
     Daily[r].Humidity    = 0;  // нет в daily
     Daily[r].Description[0] = '\0';
-    Daily[r].Precipitation = doc["daily"]["precipitation_sum"][r] | 0.0f;
+    Daily[r].Precipitation = (r == 0 && hasHourlyRemaining)
+                                 ? remainingTodayPrecip
+                                 : (doc["daily"]["precipitation_sum"][r] | 0.0f);
+    if (r == 0 && hasHourlyRemaining) {
+      Daily[r].Rainfall = remainingTodayRain;
+      Daily[r].Snowfall = remainingTodaySnow;
+    }
 
     int code = doc["daily"]["weather_code"][r] | 0;
     WMO_to_Icon(code, true, Daily[r].Icon);
@@ -1082,6 +1132,7 @@ class MetNoStreamDecoder {
 
     int _h_count = 0;
     int _d_count = 0;
+    int _nowLocalDt = 0;
     float _dayHigh = -100;
     float _dayLow = 100;
     float _dayRain = 0;
@@ -1908,13 +1959,22 @@ class MetNoStreamDecoder {
           _dailyHeaderPrinted = true;
         }
 
-        char day[11];
-        size_t n = 0;
-        while (n < 10 && point.time[n]) {
-          day[n] = point.time[n];
-          n++;
+        const int tzOffset = settings.timeZone * 3600;
+        const int pointLocalDt = iso_to_unix(point.time) + tzOffset;
+        if (pointLocalDt <= 0) return;
+
+        if (_nowLocalDt <= 0) {
+          _nowLocalDt = weatherPseudoLocalNow(tzOffset, pointLocalDt);
         }
-        day[n] = '\0';
+        const int nowDayIdx = weatherLocalDayIndex(_nowLocalDt);
+        const int pointDayIdx = weatherLocalDayIndex(pointLocalDt);
+        if (pointDayIdx < nowDayIdx) return;
+
+        char day[11];
+        time_t localTime = (time_t)pointLocalDt;
+        struct tm localTm;
+        if (!gmtime_r(&localTime, &localTm)) return;
+        strftime(day, sizeof(day), "%Y-%m-%d", &localTm);
 
         if (_prevDay[0] != '\0' && strcmp(day, _prevDay) != 0) {
           finalizeDay();
@@ -1929,18 +1989,43 @@ class MetNoStreamDecoder {
 
           float precip = 0;
           const char* symbol = "";
-          if (hasNext6) {
-            precip = point.precip6;
-            symbol = point.symbol6;
-          } else if (hasNext1) {
+          // Для одного интервала берём только next_1_hours, если он есть:
+          // next_6_hours на той же точке перекрывает следующие часы.
+          if (hasNext1) {
             precip = point.precip1;
             symbol = point.symbol1;
+          } else if (hasNext6) {
+            precip = point.precip6;
+            symbol = point.symbol6;
           }
 
-          if (strstr(symbol, "snow")) {
-            _daySnow += precip;
-          } else {
-            _dayRain += precip;
+          const int bucketHours = hasNext1 ? 1 : (hasNext6 ? 6 : 0);
+          float includeRatio = 0.0f;
+          if (bucketHours > 0) {
+            if (pointDayIdx > nowDayIdx) {
+              includeRatio = 1.0f;
+            } else if (pointDayIdx == nowDayIdx) {
+              // Для текущих локальных суток учитываем только пересечение
+              // интервала точки с остатком дня начиная с текущего часа.
+              const int bucketSec = bucketHours * 3600;
+              const int bucketStart = pointLocalDt;
+              const int bucketEnd = bucketStart + bucketSec;
+              const int dayEnd = (nowDayIdx + 1) * 86400;
+              const int cutoff = weatherLocalHourStart(_nowLocalDt);
+              const int overlapStart = bucketStart > cutoff ? bucketStart : cutoff;
+              const int overlapEnd = bucketEnd < dayEnd ? bucketEnd : dayEnd;
+              if (overlapEnd > overlapStart) {
+                includeRatio = (float)(overlapEnd - overlapStart) / (float)bucketSec;
+              }
+            }
+          }
+          if (includeRatio > 0.0f) {
+            const float amount = precip * includeRatio;
+            if (strstr(symbol, "snow")) {
+              _daySnow += amount;
+            } else {
+              _dayRain += amount;
+            }
           }
 
           if (strstr(point.time, "12:00") && symbol[0] != '\0') {
@@ -2448,6 +2533,10 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
         }
     }
 
+    int nowLocalDt = weatherPseudoLocalNow(tzOffset, WxConditions[0].Dt);
+    const int todayDayIdx = weatherLocalDayIndex(nowLocalDt);
+    const int remainingCutoff = weatherLocalHourStart(nowLocalDt);
+
     if (print) {
         DEBUG("Init: ", static_cast<const char*>(initStr));
         DEBUG("Temp: ", WxConditions[0].Temperature);
@@ -2482,6 +2571,37 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
     int bestHourDiff = 999;
     Forecast_record_type point;
 
+    // Если прогноз 7Timer начинается уже со следующих локальных суток,
+    // оставляем Daily[0] за текущими сутками с нулевыми оставшимися осадками.
+    if (weatherLocalDayIndex(WxConditions[0].Dt) > todayDayIdx && d_count < max_dayly_readings) {
+        time_t nowT = (time_t)nowLocalDt;
+        struct tm nowLocalTm;
+        if (gmtime_r(&nowT, &nowLocalTm)) {
+            char todayBuf[16];
+            strftime(todayBuf, sizeof(todayBuf), "%Y-%m-%d", &nowLocalTm);
+            char dateBuf[32];
+            snprintf(dateBuf, sizeof(dateBuf), "%sT12:00:00", todayBuf);
+            SevenTimerClearRecord(Daily[d_count]);
+            Daily[d_count].Dt = iso_to_unix(dateBuf);
+            Daily[d_count].Timezone = tzOffset;
+            Daily[d_count].lat = settings.latitude;
+            Daily[d_count].lon = settings.longitude;
+            Daily[d_count].High = WxConditions[0].Temperature;
+            Daily[d_count].Low = WxConditions[0].Temperature;
+            Daily[d_count].Rainfall = 0.0f;
+            Daily[d_count].Snowfall = 0.0f;
+            Daily[d_count].Precipitation = 0.0f;
+            strlcpy(Daily[d_count].Icon, WxConditions[0].Icon, sizeof(Daily[d_count].Icon));
+            strlcpy(Daily[d_count].Description, WxConditions[0].Description, sizeof(Daily[d_count].Description));
+            if (print) {
+                DEBUG("Day ", d_count, ": ", todayBuf, " (нет точек на сегодня)");
+                DEBUG("  High: ", WxConditions[0].Temperature, " Low: ", WxConditions[0].Temperature, " Precip: ", 0.0f);
+                DEBUG("  Icon: ", WxConditions[0].Icon);
+            }
+            d_count++;
+        }
+    }
+
     for (size_t i = 0; i < series.size(); i++) {
         JsonObject item = series[i];
         SevenTimerParsePoint(item, initUnix, tzOffset, point);
@@ -2489,6 +2609,8 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
         time_t tt = point.Dt;
         struct tm* tmv = gmtime(&tt);
         if (!tmv) continue;
+        // Точки предыдущих локальных суток не должны попадать в Daily[0].
+        if (weatherLocalDayIndex(point.Dt) < todayDayIdx) continue;
         char dayBuf[16];
         strftime(dayBuf, sizeof(dayBuf), "%Y-%m-%d", tmv);
         char day[11];
@@ -2531,8 +2653,23 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
 
         if (point.Temperature > dayHigh) dayHigh = point.Temperature;
         if (point.Temperature < dayLow) dayLow = point.Temperature;
-        dayRain += point.Rainfall;
-        daySnow += point.Snowfall;
+        // Для текущих локальных суток учитываем только пересечение 3-часового
+        // интервала точки с остатком дня начиная с текущего часа.
+        float includeRatio = 1.0f;
+        if (weatherLocalDayIndex(point.Dt) == todayDayIdx) {
+            const int bucketSec = 3 * 3600;
+            const int bucketEnd = point.Dt + bucketSec;
+            const int dayEnd = (todayDayIdx + 1) * 86400;
+            const int overlapStart = point.Dt > remainingCutoff ? point.Dt : remainingCutoff;
+            const int overlapEnd = bucketEnd < dayEnd ? bucketEnd : dayEnd;
+            includeRatio = (overlapEnd > overlapStart)
+                               ? (float)(overlapEnd - overlapStart) / (float)bucketSec
+                               : 0.0f;
+        }
+        if (includeRatio > 0.0f) {
+            dayRain += point.Rainfall * includeRatio;
+            daySnow += point.Snowfall * includeRatio;
+        }
 
         int diff = abs(tmv->tm_hour - 12);
         if (diff < bestHourDiff && point.Icon[0]) {
@@ -2864,6 +3001,21 @@ class WeatherApiStreamDecoder {
         rec.lon = _locLon;
       }
       for (int i = _d_count; i < max_dayly_readings; i++) SevenTimerClearRecord(Daily[i]);
+
+      // Осадки на оставшуюся часть текущих локальных суток.
+      int nowDt = _locTimePseudo;
+      if (nowDt <= 0 && _locTimeEpoch > 0) nowDt = _locTimeEpoch + tzOffset;
+      if (nowDt <= 0) nowDt = curDt;
+      float remaining = 0.0f;
+      float remainingRain = 0.0f;
+      float remainingSnow = 0.0f;
+      if (_d_count > 0 && weatherSumRemainingToday(WxForecast, _h_count, nowDt,
+                                                   remaining, remainingRain, remainingSnow)) {
+        Daily[0].Precipitation = remaining;
+        Daily[0].Rainfall = remainingRain;
+        Daily[0].Snowfall = remainingSnow;
+        if (_print) DEBUG(SIMBOL_INFO, "[WEATHERAPI] Remaining today precipitation: ", remaining);
+      }
 
       float pressure_trend = 0.0f;
       if (_h_count >= 3 && WxForecast[2].Dt != 0) {
@@ -4563,6 +4715,19 @@ class VisualCrossingStreamDecoder {
         rec.lon = lon;
       }
       for (int i = _d_count; i < max_dayly_readings; i++) SevenTimerClearRecord(Daily[i]);
+
+      // Осадки на оставшуюся часть текущих локальных суток. Для второго
+      // запроса используются почасовые записи, сохранённые после первого.
+      float remaining = 0.0f;
+      float remainingRain = 0.0f;
+      float remainingSnow = 0.0f;
+      if (_d_count > 0 && weatherSumRemainingToday(WxForecast, max_readings, curDt,
+                                                   remaining, remainingRain, remainingSnow)) {
+        Daily[0].Precipitation = remaining;
+        Daily[0].Rainfall = remainingRain;
+        Daily[0].Snowfall = remainingSnow;
+        if (_print) DEBUG(SIMBOL_INFO, "[VISUALCROSSING] Remaining today precipitation: ", remaining);
+      }
 
       // Почасовой прогноз сохраняется между первым и вторым запросами.
       float pressure_trend = 0.0f;
