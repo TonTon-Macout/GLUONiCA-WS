@@ -1,6 +1,6 @@
 #pragma once
 #include <Arduino.h>
-#include <ArduinoJson.h>
+#include "GSONCompat.h"
 #include <PubSubClient.h>
 #include <WiFiClient.h>
 #include <vector>
@@ -62,8 +62,12 @@ class HA_MQTT {
     HA_MQTT(WiFiClient& client) : mqtt(client) {
         wifi = &client;
         //wifi->setTimeout(_wifi_timeout);
-        sensors.reserve(10);
-        
+    }
+
+    void reserveSensors(size_t count) {
+        if (sensors.capacity() < count) {
+            sensors.reserve(count);
+        }
     }
 
     bool isConnected(){
@@ -301,15 +305,6 @@ class HA_MQTT {
     }
 
     void publishBirth() {
-       // JsonDocument doc;
-       // doc["status"] = "online";
-       // doc["ip"] = WiFi.localIP().toString();
-       // doc["rssi"] = WiFi.RSSI();
-       // doc["fw"] = VERSION;
-
-       // String out;
-       // serializeJson(doc, out);
-
         //mqtt.publish(availabilityTopic().c_str(), out.c_str(), true);
         mqtt.publish(availabilityTopic().c_str(), "online", true);
     }
@@ -431,8 +426,8 @@ class HA_MQTT {
 
     void sendDiscovery() {
         for (auto& s : sensors) {
-            JsonDocument doc;
-
+            gson::Str doc;
+            doc('{');
             doc["name"] = s.name;
             doc["unique_id"] = device_id + "_" + s.key;
             doc["state_topic"] = topic_pub;
@@ -443,15 +438,18 @@ class HA_MQTT {
             if (s.device_class.length()) doc["device_class"] = s.device_class;
             if (s.precision) doc["suggested_display_precision"] = s.precision;
 
-            JsonObject dev = doc["device"].to<JsonObject>();
-            dev["identifiers"][0] = device_id;
-            dev["name"] = client_name;
-            dev["model"] = _model;
-            dev["manufacturer"] = _manufacturer;
+            doc["device"]('{');
+            doc["identifiers"]('[');
+            doc += device_id;
+            doc(']');
+            doc["name"] = client_name;
+            doc["model"] = _model;
+            doc["manufacturer"] = _manufacturer;
+            doc('}');
 
             String payload;
-            serializeJson(doc, payload);
-
+            payload.reserve(doc.length());
+            payload.concat(doc.buf(), doc.length());
             String topic = "homeassistant/sensor/" + device_id + "/" + s.key + "/config";
 
             if (!mqtt.publish(topic.c_str(), payload.c_str(), true)) {
@@ -462,25 +460,25 @@ class HA_MQTT {
         }
     }
 
-    bool sendState(std::function<void(JsonDocument&)> fill, bool retain = true) {
+    bool sendState(std::function<void(gson::Str&)> fill, bool retain = true) {
         if (!mqtt.connected()) return false;
 
-        JsonDocument doc;
+        gson::Str doc;
+        doc('{');
         fill(doc);
+        doc('}');
 
         String out;
-        serializeJson(doc, out);
-
+        out.reserve(doc.length());
+        out.concat(doc.buf(), doc.length());
         if (!mqtt.publish(topic_pub.c_str(), out.c_str(), retain)) {
             Serial.println("State publish failed");
             return false;
         }
         return true;
-
     }
 
-    
-    bool sendAndSleep(std::function<void(JsonDocument&)> fill, bool retain = true) {
+    bool sendAndSleep(std::function<void(gson::Str&)> fill, bool retain = true) {
         if (!reconnect(true)) return false;
 
         sendState(fill, retain);
@@ -490,4 +488,5 @@ class HA_MQTT {
 
         return true;
     }
+
 };
