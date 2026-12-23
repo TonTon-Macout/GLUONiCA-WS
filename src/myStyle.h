@@ -1,6 +1,9 @@
 #pragma once
 #include <Arduino.h>
 const char  mystyle[] PROGMEM = R"rawliteral(
+    .page {
+        padding-top: 35px;
+    }
     .weather-container {
       margin: 0 auto;
     }

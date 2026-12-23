@@ -14,6 +14,28 @@ extern const int max_dayly_readings;
 // Plausible Unix timestamp (after 1973) to reject empty or broken dates.
 static inline bool isPlausibleWeatherUnix(int dt) { return dt > 100000000; }
 
+// Категории ошибок получения погоды. Значения вне диапазона HTTP-кодов
+// используются для ошибок, которые возникают до/после HTTP-запроса.
+enum WeatherFetchErrorCode : int16_t {
+  WEATHER_ERR_NONE = 0,
+  WEATHER_ERR_WIFI = -100,
+  WEATHER_ERR_HTTP_BEGIN = -101,
+  WEATHER_ERR_NO_MEMORY = -102,
+  WEATHER_ERR_PAYLOAD_TOO_LARGE = -103,
+  WEATHER_ERR_PAYLOAD_READ = -104,
+  WEATHER_ERR_JSON_PARSE = -105,
+  WEATHER_ERR_JSON_NO_MEMORY = -106,
+  WEATHER_ERR_BAD_DATA = -107,
+  WEATHER_ERR_UNSUPPORTED = -109,
+  WEATHER_ERR_UNKNOWN = -110,
+};
+
+static inline void setWeatherFetchError(int16_t* outCode, String* outStr,
+                                        int16_t code, const char* detail = "") {
+  if (outCode) *outCode = code;
+  if (outStr) *outStr = detail ? String(detail) : String();
+}
+
 // Прогнозные метки времени в декодерах хранятся как псевдолокальные
 // Unix-времена: UTC-эпоха локальных часов точки. Поэтому границы локальных
 // суток и часов считаем прямо по ним, без обращения к системной TZ.
@@ -113,14 +135,16 @@ float SumOfPrecip(float DataArray[], int readings);
 String TitleCase(String text);
 double NormalizedMoonPhase(int d, int m, int y);
 
-bool ReceiveOpenMeteoWeather(WiFiClient& client, bool print);
-bool DecodeOpenMeteoWeather(const char* payload, size_t length, bool print);
+bool ReceiveOpenMeteoWeather(WiFiClient& client, bool print, int16_t& errCode, String& errStr);
+bool DecodeOpenMeteoWeather(const char* payload, size_t length, bool print,
+                            int16_t* outErrCode = nullptr, String* outErrStr = nullptr);
 
-bool ReceiveMetNoWeather(WiFiClient& client, bool print);
+bool ReceiveMetNoWeather(WiFiClient& client, bool print, int16_t& errCode, String& errStr);
 bool DecodeMetNoWeather(const char* payload, size_t length, bool print);
 
-bool Receive7TimerWeather(WiFiClient& client, bool print);
-bool Decode7TimerWeather(const char* payload, size_t length, bool print);
+bool Receive7TimerWeather(WiFiClient& client, bool print, int16_t& errCode, String& errStr);
+bool Decode7TimerWeather(const char* payload, size_t length, bool print,
+                         int16_t* outErrCode = nullptr, String* outErrStr = nullptr);
 void SevenTimerWeatherToIcon(const char* weather, char out[4]);
 
 bool ReceiveWeatherApiWeather(WiFiClient& client, bool print, int16_t& errCode, String& errStr);
@@ -388,10 +412,13 @@ class BoundedHTTPClient : public HTTPClient {
 // Читает тело HTTP-ответа в готовый буфер, не создавая String.
 // BoundedHTTPClient::writeToStream сам разбирает Content-Length и chunked
 // и ограничивает время чтения.
-static bool receiveHttpPayload(BoundedHTTPClient& http, char* buf, size_t cap, size_t& outLen) {
+static bool receiveHttpPayload(BoundedHTTPClient& http, char* buf, size_t cap, size_t& outLen,
+                               int* outError = nullptr, bool* outOverflow = nullptr) {
     WeatherPayloadStream sink(buf, cap - 1);  // оставляем место под '\0'
     int total = http.writeToStream(&sink);
     outLen = sink.length();
+    if (outError) *outError = total;
+    if (outOverflow) *outOverflow = sink.overflow();
     if (total < 0 || sink.overflow() || outLen == 0) return false;
     buf[outLen] = 0;
     return true;
@@ -399,7 +426,9 @@ static bool receiveHttpPayload(BoundedHTTPClient& http, char* buf, size_t cap, s
 
 
 //Open-Meteo.com #################################################################################
-bool ReceiveOpenMeteoWeather(WiFiClient& client, bool print) {
+bool ReceiveOpenMeteoWeather(WiFiClient& client, bool print, int16_t& errCode, String& errStr) {
+  errCode = WEATHER_ERR_NONE;
+  errStr = "";
   printHeap("[OPEN-METEO] запрос");
   if (print) DEBUG(SIMBOL_WAR, "[OPEN-METEO][Receive] FreeHeap before request: ", ESP.getFreeHeap(), " bytes");
 
@@ -426,6 +455,7 @@ bool ReceiveOpenMeteoWeather(WiFiClient& client, bool print) {
 
   if (!http.begin(client, "api.open-meteo.com", 80, uri, true)) {
     DEBUG(SIMBOL_ERR, "[OPEN-METEO] HTTP begin failed");
+    setWeatherFetchError(&errCode, &errStr, WEATHER_ERR_HTTP_BEGIN);
     return false;
   }
 
@@ -434,6 +464,7 @@ bool ReceiveOpenMeteoWeather(WiFiClient& client, bool print) {
 
   if (!allocateWeatherPayload()) {
     DEBUG(SIMBOL_ERR, "[OPEN-METEO] Payload buffer allocation failed");
+    setWeatherFetchError(&errCode, &errStr, WEATHER_ERR_NO_MEMORY);
     http.end();
     client.stop();
     return false;
@@ -447,6 +478,8 @@ bool ReceiveOpenMeteoWeather(WiFiClient& client, bool print) {
     DEBUG(SIMBOL_ERR, "[OPEN-METEO] HTTP error: ", http.errorToString(httpCode));
     DEBUG(SIMBOL_ERR, "[OPEN-METEO] WiFi status: ", WiFi.status());
     DEBUG(SIMBOL_ERR, "[OPEN-METEO] RSSI: ", WiFi.RSSI());
+    errCode = (int16_t)httpCode;
+    errStr = (httpCode < 0) ? http.errorToString(httpCode) : ("HTTP " + String(httpCode));
     http.end();
     client.stop();
     releaseWeatherPayload();
@@ -456,8 +489,27 @@ bool ReceiveOpenMeteoWeather(WiFiClient& client, bool print) {
   // Тело читаем сразу в буфер, выделенный перед запросом: без String и
   // без дополнительной копии, которую раньше делал GSON.
   size_t payloadSize = 0;
-  if (!weather_payload || !receiveHttpPayload(http, weather_payload, WEATHER_PAYLOAD_CAPACITY, payloadSize)) {
+  int readError = 0;
+  bool payloadOverflow = false;
+  if (!weather_payload) {
+    setWeatherFetchError(&errCode, &errStr, WEATHER_ERR_NO_MEMORY);
+    http.end();
+    client.stop();
+    releaseWeatherPayload();
+    return false;
+  }
+  if (!receiveHttpPayload(http, weather_payload, WEATHER_PAYLOAD_CAPACITY, payloadSize, &readError, &payloadOverflow)) {
     DEBUG(SIMBOL_ERR, "[OPEN-METEO] Payload read failed or buffer overflow");
+    if (payloadOverflow) {
+      setWeatherFetchError(&errCode, &errStr, WEATHER_ERR_PAYLOAD_TOO_LARGE, "ответ больше 48 КБ");
+    } else if (readError < 0) {
+      errCode = (int16_t)readError;
+      errStr = http.errorToString(readError);
+    } else if (payloadSize == 0) {
+      setWeatherFetchError(&errCode, &errStr, WEATHER_ERR_BAD_DATA, "сервер вернул пустой ответ");
+    } else {
+      setWeatherFetchError(&errCode, &errStr, WEATHER_ERR_PAYLOAD_READ);
+    }
     http.end();
     client.stop();
     releaseWeatherPayload();
@@ -475,13 +527,14 @@ bool ReceiveOpenMeteoWeather(WiFiClient& client, bool print) {
   }
 
   clearWeatherData();
-  bool ok = DecodeOpenMeteoWeather(weather_payload, payloadSize, print);
+  bool ok = DecodeOpenMeteoWeather(weather_payload, payloadSize, print, &errCode, &errStr);
   releaseWeatherPayload();
   printHeap("[OPEN-METEO] после разбора JSON");
   return ok;
 }
 
-bool DecodeOpenMeteoWeather(const char* payload, size_t length, bool print) {
+bool DecodeOpenMeteoWeather(const char* payload, size_t length, bool print,
+                            int16_t* outErrCode, String* outErrStr) {
   if (print) DEBUG(SIMBOL_WAR, "===== Decoding Data from Open-Meteo ======");
 
   JsonDocument doc;
@@ -491,6 +544,17 @@ bool DecodeOpenMeteoWeather(const char* payload, size_t length, bool print) {
 
   if (error) {
     DEBUG(SIMBOL_ERR, "deserializeJson() failed: ", error.c_str());
+    if (outErrCode || outErrStr) {
+      int16_t ec = (strcmp(error.c_str(), "Alloc") == 0)
+                       ? WEATHER_ERR_JSON_NO_MEMORY
+                       : WEATHER_ERR_JSON_PARSE;
+      if (outErrCode) *outErrCode = ec;
+      if (outErrStr) {
+        *outErrStr = (ec == WEATHER_ERR_JSON_NO_MEMORY)
+                         ? "недостаточно памяти для разбора JSON"
+                         : "ошибка разбора JSON: " + String(error.c_str());
+      }
+    }
     if(print) DEBUG(SIMBOL_WAR, "[OPEN-METEO][Decode] FreeHeap: ", ESP.getFreeHeap(), " bytes");
     DEBUG(SIMBOL_ERR, "[OPEN-METEO] Payload length: ", length, " bytes");
 
@@ -520,6 +584,8 @@ bool DecodeOpenMeteoWeather(const char* payload, size_t length, bool print) {
   if (!isPlausibleWeatherUnix(curDt)) {
     DEBUG(SIMBOL_ERR, "[OPEN-METEO] Invalid or missing current time");
     if (print) DEBUG(SIMBOL_WAR, "[OPEN-METEO][Decode] FreeHeap: ", ESP.getFreeHeap(), " bytes");
+    setWeatherFetchError(outErrCode, outErrStr, WEATHER_ERR_BAD_DATA,
+                         "в ответе нет корректного времени наблюдения");
     return false;
   }
 
@@ -2067,7 +2133,9 @@ class MetNoDecodeSink : public Stream {
     bool _failed = false;
 };
 
-bool ReceiveMetNoWeather(WiFiClient& client, bool print) {
+bool ReceiveMetNoWeather(WiFiClient& client, bool print, int16_t& errCode, String& errStr) {
+  errCode = WEATHER_ERR_NONE;
+  errStr = "";
   printHeap("[MET.NO] запрос");
   client.stop();
   if(print) DEBUG(SIMBOL_WAR, "[MET.NO][Receive] FreeHeap: ", ESP.getFreeHeap(), " bytes");
@@ -2080,6 +2148,7 @@ bool ReceiveMetNoWeather(WiFiClient& client, bool print) {
 
   if (!http.begin(url)) {   
     DEBUG(SIMBOL_ERR, "[MET.NO] HTTP begin failed");
+    setWeatherFetchError(&errCode, &errStr, WEATHER_ERR_HTTP_BEGIN);
     return false;
   }
 
@@ -2118,11 +2187,34 @@ bool ReceiveMetNoWeather(WiFiClient& client, bool print) {
         else if (streamed < 0) DEBUG(SIMBOL_ERR, http.errorToString(streamed));
         DEBUG(SIMBOL_ERR, "[MET.NO] Bytes received: ", decoder.bytesReceived());
       }
+      if (decoder.errorText()) {
+        String detail = decoder.errorText();
+        bool badData = detail.indexOf("timeseries") >= 0 || detail.indexOf("current time") >= 0;
+        setWeatherFetchError(&errCode, &errStr, badData ? WEATHER_ERR_BAD_DATA : WEATHER_ERR_JSON_PARSE,
+                             detail.c_str());
+      } else if (streamed < 0) {
+        errCode = (int16_t)streamed;
+        errStr = http.errorToString(streamed);
+      } else if (sink.failed()) {
+        setWeatherFetchError(&errCode, &errStr, WEATHER_ERR_PAYLOAD_READ, "ошибка сохранения ответа");
+      } else {
+        setWeatherFetchError(&errCode, &errStr, WEATHER_ERR_UNKNOWN);
+      }
       return false;
     }
 
     if (print) DEBUG(SIMBOL_INFO, "[MET.NO] Payload size: ", decoder.bytesReceived(), " bytes");
     bool ok = decoder.finish();
+    if (!ok) {
+      if (decoder.errorText()) {
+        String detail = decoder.errorText();
+        bool badData = detail.indexOf("timeseries") >= 0 || detail.indexOf("current time") >= 0;
+        setWeatherFetchError(&errCode, &errStr, badData ? WEATHER_ERR_BAD_DATA : WEATHER_ERR_JSON_PARSE,
+                             detail.c_str());
+      } else {
+        setWeatherFetchError(&errCode, &errStr, WEATHER_ERR_JSON_PARSE);
+      }
+    }
     printHeap("[MET.NO] после разбора JSON");
     return ok;
   } 
@@ -2131,6 +2223,8 @@ bool ReceiveMetNoWeather(WiFiClient& client, bool print) {
     DEBUG(SIMBOL_ERR, "[MET.NO] HTTP error: ", http.errorToString(httpCode));
     DEBUG(SIMBOL_ERR, "[MET.NO] WiFi status: ", WiFi.status());
     DEBUG(SIMBOL_ERR, "[MET.NO] RSSI: ", WiFi.RSSI());
+    errCode = (int16_t)httpCode;
+    errStr = (httpCode < 0) ? http.errorToString(httpCode) : ("HTTP " + String(httpCode));
     http.end();
     client.stop();
     return false;
@@ -2355,7 +2449,9 @@ void SevenTimerParsePoint(JsonObject item, int initUnix, int tzOffset, Forecast_
   rec.PoP = 0.0f;        // вероятность осадков отсутствует
 }
 
-bool Receive7TimerWeather(WiFiClient& client, bool print) {
+bool Receive7TimerWeather(WiFiClient& client, bool print, int16_t& errCode, String& errStr) {
+    errCode = WEATHER_ERR_NONE;
+    errStr = "";
     printHeap("[7TIMER] запрос");
     client.stop();
     
@@ -2384,6 +2480,7 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
 
     if (!http.begin(url)) {
         DEBUG(SIMBOL_ERR, "[7TIMER] HTTP begin failed");
+        setWeatherFetchError(&errCode, &errStr, WEATHER_ERR_HTTP_BEGIN);
         return false;
     }
 
@@ -2400,6 +2497,7 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
 
     if (!allocateWeatherPayload()) {
         DEBUG(SIMBOL_ERR, "[7TIMER] Payload buffer allocation failed");
+        setWeatherFetchError(&errCode, &errStr, WEATHER_ERR_NO_MEMORY);
         http.end();
         client.stop();
         return false;
@@ -2410,8 +2508,27 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
 
     if (httpCode == HTTP_CODE_OK) {
         size_t payloadSize = 0;
-        if (!weather_payload || !receiveHttpPayload(http, weather_payload, WEATHER_PAYLOAD_CAPACITY, payloadSize)) {
+        int readError = 0;
+        bool payloadOverflow = false;
+        if (!weather_payload) {
+            setWeatherFetchError(&errCode, &errStr, WEATHER_ERR_NO_MEMORY);
+            http.end();
+            client.stop();
+            releaseWeatherPayload();
+            return false;
+        }
+        if (!receiveHttpPayload(http, weather_payload, WEATHER_PAYLOAD_CAPACITY, payloadSize, &readError, &payloadOverflow)) {
             DEBUG(SIMBOL_ERR, "[7TIMER] Payload read failed or buffer overflow");
+            if (payloadOverflow) {
+                setWeatherFetchError(&errCode, &errStr, WEATHER_ERR_PAYLOAD_TOO_LARGE, "ответ больше 48 КБ");
+            } else if (readError < 0) {
+                errCode = (int16_t)readError;
+                errStr = http.errorToString(readError);
+            } else if (payloadSize == 0) {
+                setWeatherFetchError(&errCode, &errStr, WEATHER_ERR_BAD_DATA, "сервер вернул пустой ответ");
+            } else {
+                setWeatherFetchError(&errCode, &errStr, WEATHER_ERR_PAYLOAD_READ);
+            }
             http.end();
             client.stop();
             releaseWeatherPayload();
@@ -2429,7 +2546,7 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
         printHeap("[7TIMER] соединение закрыто");
 
         clearWeatherData();
-        bool ok = Decode7TimerWeather(weather_payload, payloadSize, print);
+        bool ok = Decode7TimerWeather(weather_payload, payloadSize, print, &errCode, &errStr);
         releaseWeatherPayload();
 
         printHeap("[7TIMER] после разбора JSON");
@@ -2443,6 +2560,8 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
     DEBUG(SIMBOL_ERR, "[7TIMER] WiFi status: ", WiFi.status());
     DEBUG(SIMBOL_ERR, "[7TIMER] RSSI: ", WiFi.RSSI());
 
+    errCode = (int16_t)httpCode;
+    errStr = (httpCode < 0) ? http.errorToString(httpCode) : ("HTTP " + String(httpCode));
     http.end();
     client.stop();
     releaseWeatherPayload();
@@ -2450,7 +2569,8 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
 }
 
 
-    bool  Decode7TimerWeather(const char* payload, size_t length, bool print) {
+    bool  Decode7TimerWeather(const char* payload, size_t length, bool print,
+                              int16_t* outErrCode, String* outErrStr) {
     if (print) DEBUG(SIMBOL_WAR, "===== Decoding Data from 7Timer =====");
 
     JsonDocument doc;
@@ -2464,6 +2584,7 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
 
     if (start >= length) {
         DEBUG(SIMBOL_ERR, "[7TIMER] Empty JSON payload");
+        setWeatherFetchError(outErrCode, outErrStr, WEATHER_ERR_BAD_DATA, "сервер вернул пустой ответ");
         return false;
     }
 
@@ -2471,6 +2592,17 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
 
     if (error) {
         DEBUG(SIMBOL_ERR, "deserializeJson() failed: ", error.c_str());
+        if (outErrCode || outErrStr) {
+            int16_t ec = (strcmp(error.c_str(), "Alloc") == 0)
+                             ? WEATHER_ERR_JSON_NO_MEMORY
+                             : WEATHER_ERR_JSON_PARSE;
+            if (outErrCode) *outErrCode = ec;
+            if (outErrStr) {
+                *outErrStr = (ec == WEATHER_ERR_JSON_NO_MEMORY)
+                                 ? "недостаточно памяти для разбора JSON"
+                                 : "ошибка разбора JSON: " + String(error.c_str());
+            }
+        }
         DEBUG(SIMBOL_ERR, "[7TIMER] Payload length: ", length, " bytes");
         char head[81];
         size_t headLen = length < 80 ? length : 80;
@@ -2490,6 +2622,8 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
     JsonArray series = doc["dataseries"];
     if (series.size() == 0) {
         DEBUG(SIMBOL_ERR, "[7TIMER] No dataseries data");
+        setWeatherFetchError(outErrCode, outErrStr, WEATHER_ERR_BAD_DATA,
+                             "в ответе нет данных прогноза");
         return false;
     }
 
@@ -2503,6 +2637,8 @@ bool Receive7TimerWeather(WiFiClient& client, bool print) {
     int initUnix = iso_to_unix(initIso);
     if (!isPlausibleWeatherUnix(initUnix)) {
         DEBUG(SIMBOL_ERR, "[7TIMER] Invalid init: ", initStr);
+        setWeatherFetchError(outErrCode, outErrStr, WEATHER_ERR_BAD_DATA,
+                             "в ответе некорректное время формирования прогноза");
         return false;
     }
 
@@ -3246,6 +3382,7 @@ class WeatherApiStreamDecoder {
     bool _curIsDay = true;
 
     int _hourIndex = 0;
+    int _hourStartHour = 0;
     uint32_t _hourSeen = 0;
     bool _hourCondValid = false;
     int _hourCr = 0;
@@ -3671,8 +3808,14 @@ class WeatherApiStreamDecoder {
             ctx = CTX_DAY_ITEM;
           }
         } else if (parent.ctx == CTX_HOUR_ARRAY) {
-          if (parent.index < max_readings) {
-            _hourIndex = parent.index;
+          // Сдвигаем 24-часовое окно так, чтобы WxForecast[0] был текущим
+          // локальным часом: хвост сегодняшнего дня + начало следующего.
+          int slot = -1;
+          if (_dayIndex == 0) slot = (int)parent.index - _hourStartHour;
+          else if (_dayIndex == 1)
+            slot = max_readings - _hourStartHour + (int)parent.index;
+          if (slot >= 0 && slot < max_readings) {
+            _hourIndex = slot;
             _hourSeen = 0;
             _hourCondValid = false;
             _hourCr = 0;
@@ -3828,10 +3971,14 @@ class WeatherApiStreamDecoder {
         _daysTotal = 0;
         _d_count = 0;
       } else if (ctx == CTX_HOUR_ARRAY) {
-        _sawHourArray = true;
+        if (!_sawHourArray) {
+          _sawHourArray = true;
+          _hourTimeMask = 0;
+          _h_count = 0;
+          int nowPseudo = _locTimePseudo > 0 ? _locTimePseudo : _updTimePseudo;
+          _hourStartHour = nowPseudo > 0 ? (int)((nowPseudo / 3600) % 24) : 0;
+        }
         _hoursTotal = 0;
-        _hourTimeMask = 0;
-        _h_count = 0;
       }
 
       return pushFrame(ctx, KIND_ARR);
@@ -3938,7 +4085,7 @@ class WeatherApiStreamDecoder {
         else if (!strcmp(key, "astro")) {
           if (_dayIndex == 0) _pendingContainer = CTX_ASTRO;
         } else if (!strcmp(key, "hour")) {
-          if (_dayIndex == 0) _pendingContainer = CTX_HOUR_ARRAY;
+          if (_dayIndex <= 1) _pendingContainer = CTX_HOUR_ARRAY;
         }
       } else if (parentCtx == CTX_DAY) {
         if (!strcmp(key, "maxtemp_c")) _pendingScalar = TGT_DAY_MAXTEMP;
@@ -4378,8 +4525,8 @@ bool ReceiveWeatherApiWeather(WiFiClient& client, bool print, int16_t& errCode, 
              settings.weatherapi_api_key, settings.latitude, settings.longitude);
 
     if (!http.begin(url)) {
-        errCode = -1;
-        errStr = "WeatherAPI: ошибка HTTP begin";
+        setWeatherFetchError(&errCode, &errStr, WEATHER_ERR_HTTP_BEGIN,
+                             "WeatherAPI: ошибка подготовки HTTP-соединения");
         DEBUG(SIMBOL_ERR, "[WEATHERAPI] HTTP begin failed");
         return false;
     }
@@ -4452,12 +4599,28 @@ bool ReceiveWeatherApiWeather(WiFiClient& client, bool print, int16_t& errCode, 
     String streamErr = (bodyTotal <= 0) ? http.errorToString(bodyTotal) : String("");
 
     if (bodyTotal <= 0 || sink.failed() || decoder.failed()) {
-        if (!errStr.length()) {
-            errCode = (bodyTotal < 0) ? (int16_t)bodyTotal : -1;
-            errStr = "WeatherAPI: ";
-            if (streamErr.length()) errStr += streamErr;
-            else if (decoder.errorText()) errStr += decoder.errorText();
-            else errStr += "ответ не прочитан";
+        if (decoder.failed() && errCode == -1) {
+            String detail = decoder.errorText() ? String(decoder.errorText()) : errStr;
+            bool badData = detail.indexOf("отсутствует") >= 0 ||
+                           detail.indexOf("invalid current time") >= 0 ||
+                           detail.indexOf("не JSON") >= 0;
+            setWeatherFetchError(&errCode, &errStr,
+                                 badData ? WEATHER_ERR_BAD_DATA : WEATHER_ERR_JSON_PARSE,
+                                 detail.c_str());
+        } else if (!errStr.length()) {
+            if (bodyTotal < 0) {
+                errCode = (int16_t)bodyTotal;
+                errStr = streamErr;
+            } else if (decoder.errorText()) {
+                setWeatherFetchError(&errCode, &errStr, WEATHER_ERR_JSON_PARSE,
+                                     decoder.errorText());
+            } else if (sink.failed()) {
+                setWeatherFetchError(&errCode, &errStr, WEATHER_ERR_PAYLOAD_READ,
+                                     "ошибка сохранения ответа");
+            } else {
+                setWeatherFetchError(&errCode, &errStr, WEATHER_ERR_BAD_DATA,
+                                     "сервер вернул пустой ответ");
+            }
         }
         DEBUG(SIMBOL_ERR, "[WEATHERAPI] Stream decode failed: ", errStr);
         DEBUG(SIMBOL_ERR, "[WEATHERAPI] HTTP body total: ", bodyTotal, " bytes");
@@ -4468,7 +4631,22 @@ bool ReceiveWeatherApiWeather(WiFiClient& client, bool print, int16_t& errCode, 
 
     bool ok = decoder.finish();
     printHeap("[WEATHERAPI] после разбора JSON");
-    if (!ok) DEBUG(SIMBOL_ERR, "[WEATHERAPI] Decode failed: ", errStr);
+    if (!ok) {
+        if (decoder.failed() && errCode == -1) {
+            String detail = decoder.errorText() ? String(decoder.errorText()) : errStr;
+            bool badData = detail.indexOf("отсутствует") >= 0 ||
+                           detail.indexOf("invalid current time") >= 0 ||
+                           detail.indexOf("не JSON") >= 0;
+            setWeatherFetchError(&errCode, &errStr,
+                                 badData ? WEATHER_ERR_BAD_DATA : WEATHER_ERR_JSON_PARSE,
+                                 detail.c_str());
+        } else if (errCode == 0) {
+            setWeatherFetchError(&errCode, &errStr, WEATHER_ERR_JSON_PARSE,
+                                 decoder.errorText() ? decoder.errorText()
+                                                     : "WeatherAPI: ошибка разбора ответа");
+        }
+        DEBUG(SIMBOL_ERR, "[WEATHERAPI] Decode failed: ", errStr);
+    }
     return ok;
 }
 
@@ -4605,6 +4783,7 @@ class VisualCrossingStreamDecoder {
       _locLat = settings.latitude;
       _locLon = settings.longitude;
       _day0Date[0] = '\0';
+      _day1Date[0] = '\0';
       _day0Sunrise[0] = '\0';
       _day0Sunset[0] = '\0';
       _tzName[0] = '\0';
@@ -4693,7 +4872,10 @@ class VisualCrossingStreamDecoder {
         rec.lon = lon;
         int dt = 0;
         if (_hourEpochArr[i] > 0) dt = _hourEpochArr[i] + tzOffset;
-        else if (_hourTimeSec[i] >= 0) dt = VisualCrossingCombineDateAndTime(_day0Date, _hourTimeSec[i]);
+        else if (_hourTimeSec[i] >= 0) {
+          const char* dateYmd = (_hourDay[i] == 1 && _day1Date[0]) ? _day1Date : _day0Date;
+          dt = VisualCrossingCombineDateAndTime(dateYmd, _hourTimeSec[i]);
+        }
         if (dt <= 0) {
           fail("Visual Crossing: отсутствует время почасового прогноза");
           return false;
@@ -4958,6 +5140,7 @@ class VisualCrossingStreamDecoder {
     bool _dayHoursStarted = false;
     char _dayIconRaw[32];
     char _day0Date[16];
+    char _day1Date[16];
     char _day0Sunrise[16];
     char _day0Sunset[16];
     char _daySunrise[16];
@@ -4967,6 +5150,7 @@ class VisualCrossingStreamDecoder {
     uint16_t _hoursTotal = 0;
     int _h_count = 0;
     int _hourIndex = 0;
+    int _hourStartHour = 0;
     uint32_t _hourSeen = 0;
     int _hourEpoch = 0;
     int _hourTimeOfDay = -1;
@@ -4977,6 +5161,7 @@ class VisualCrossingStreamDecoder {
     uint8_t _hourVariant[VC_HOUR_CAP];
     int _hourEpochArr[VC_HOUR_CAP];
     int16_t _hourTimeSec[VC_HOUR_CAP];
+    uint8_t _hourDay[VC_HOUR_CAP];
 
     bool fail(const char* msg) {
       if (!_failed) {
@@ -5326,19 +5511,28 @@ class VisualCrossingStreamDecoder {
               _day0Date[0] = '\0';
               _day0Sunrise[0] = '\0';
               _day0Sunset[0] = '\0';
+            } else if (_dayIndex == 1) {
+              _day1Date[0] = '\0';
             }
             SevenTimerClearRecord(Daily[_dayIndex]);
             ctx = CTX_DAY_ITEM;
           }
         } else if (parent.ctx == CTX_DAY_HOURS) {
-          if (parent.index < max_readings && parent.index < VC_HOUR_CAP) {
-            _hourIndex = parent.index;
+          // 24-часовое окно с текущего локального часа: остаток сегодняшнего
+          // дня и начало следующего.
+          int slot = -1;
+          if (_dayIndex == 0) slot = (int)parent.index - _hourStartHour;
+          else if (_dayIndex == 1)
+            slot = VC_HOUR_CAP - _hourStartHour + (int)parent.index;
+          if (slot >= 0 && slot < max_readings && slot < VC_HOUR_CAP) {
+            _hourIndex = slot;
             _hourSeen = 0;
             _hourEpoch = 0;
             _hourTimeOfDay = -1;
             _hourPop = 0.0f;
             _hourCondAny = false;
             _hourIconRaw[0] = '\0';
+            _hourDay[_hourIndex] = (uint8_t)_dayIndex;
             SevenTimerClearRecord(WxForecast[_hourIndex]);
             ctx = CTX_HOUR_ITEM;
           }
@@ -5475,9 +5669,18 @@ class VisualCrossingStreamDecoder {
         _daysTotal = 0;
         _d_count = 0;
       } else if (ctx == CTX_DAY_HOURS) {
-        _sawHourArray = true;
+        if (!_sawHourArray) {
+          _sawHourArray = true;
+          _h_count = 0;
+          int tzOffset = settings.timeZone * 3600;
+          if (_tzOffsetSeen && _tzOffsetHours >= -14.0f && _tzOffsetHours <= 14.0f) {
+            float v = _tzOffsetHours * 3600.0f;
+            tzOffset = (int)(v >= 0 ? v + 0.5f : v - 0.5f);
+          }
+          int nowLocal = weatherPseudoLocalNow(tzOffset, 0);
+          _hourStartHour = nowLocal > 0 ? (int)((nowLocal / 3600) % 24) : 0;
+        }
         _hoursTotal = 0;
-        _h_count = 0;
         _dayHoursStarted = true;
       }
 
@@ -5592,7 +5795,7 @@ class VisualCrossingStreamDecoder {
         else if (!strcmp(key, "sunrise")) _pendingScalar = TGT_DAY_SUNRISE;
         else if (!strcmp(key, "sunset")) _pendingScalar = TGT_DAY_SUNSET;
         else if (!strcmp(key, "hours")) {
-          if (_dayIndex == 0 && !_dayHoursStarted) _pendingContainer = CTX_DAY_HOURS;
+          if (_dayIndex <= 1 && !_dayHoursStarted) _pendingContainer = CTX_DAY_HOURS;
         }
       } else if (parentCtx == CTX_HOUR_ITEM) {
         if (!strcmp(key, "datetime")) _pendingScalar = TGT_HOUR_DATETIME;
@@ -5767,6 +5970,7 @@ class VisualCrossingStreamDecoder {
               Daily[_dayIndex].Dt = dt;
               _daySeen |= DAY_BIT_DATE;
               if (_dayIndex == 0) copyField(_day0Date, sizeof(_day0Date), str);
+              else if (_dayIndex == 1) copyField(_day1Date, sizeof(_day1Date), str);
             }
           }
           break;
@@ -6075,13 +6279,13 @@ bool ReceiveVisualCrossingWeather(WiFiClient& client, bool print, int16_t& errCo
                      "%.5f,%.5f/%s?unitGroup=metric&include=%s&elements=%s&contentType=json",
                      settings.latitude, settings.longitude, dateRange, include, elements);
     if (n < 0 || n >= (int)sizeof(url)) {
-      errCode = -1;
-      errStr = "Visual Crossing: слишком длинный URL";
+      setWeatherFetchError(&errCode, &errStr, WEATHER_ERR_HTTP_BEGIN,
+                           "Visual Crossing: слишком длинный URL запроса");
       return false;
     }
     if (useKey && !VisualCrossingAppendKeyToUrl(url, sizeof(url), keyBuf)) {
-      errCode = -1;
-      errStr = "Visual Crossing: слишком длинный API key";
+      setWeatherFetchError(&errCode, &errStr, WEATHER_ERR_HTTP_BEGIN,
+                           "Visual Crossing: не удалось добавить API key в запрос");
       return false;
     }
 
@@ -6102,8 +6306,8 @@ bool ReceiveVisualCrossingWeather(WiFiClient& client, bool print, int16_t& errCo
     }
 
     if (!http.begin(secureClient, url)) {
-      errCode = -1;
-      errStr = "Visual Crossing: ошибка HTTPS begin";
+      setWeatherFetchError(&errCode, &errStr, WEATHER_ERR_HTTP_BEGIN,
+                           "Visual Crossing: ошибка подготовки HTTPS-соединения");
       DEBUG(SIMBOL_ERR, "[VISUALCROSSING] HTTP begin failed");
       http.end();
       secureClient.stop();
@@ -6168,14 +6372,30 @@ bool ReceiveVisualCrossingWeather(WiFiClient& client, bool print, int16_t& errCo
     printHeap("[VISUALCROSSING] соединение закрыто");
 
     if (bodyTotal <= 0 || sink.failed() || decoder.failed()) {
-      if (!errStr.length()) {
-        errCode = (bodyTotal < 0) ? (int16_t)bodyTotal : -1;
-        errStr = "Visual Crossing: ";
-        if (streamErr.length()) errStr += streamErr;
-        else if (decoder.errorText()) errStr += decoder.errorText();
-        else errStr += "ответ не прочитан";
+      if (decoder.failed() && errCode == -1) {
+        String detail = decoder.errorText() ? String(decoder.errorText()) : errStr;
+        bool badData = detail.indexOf("отсутствует") >= 0 ||
+                       detail.indexOf("нет ") >= 0 ||
+                       detail.indexOf("invalid") >= 0;
+        setWeatherFetchError(&errCode, &errStr,
+                             badData ? WEATHER_ERR_BAD_DATA : WEATHER_ERR_JSON_PARSE,
+                             detail.c_str());
+      } else if (!errStr.length()) {
+        if (bodyTotal < 0) {
+          errCode = (int16_t)bodyTotal;
+          errStr = streamErr;
+        } else if (decoder.errorText()) {
+          setWeatherFetchError(&errCode, &errStr, WEATHER_ERR_JSON_PARSE,
+                               decoder.errorText());
+        } else if (sink.failed()) {
+          setWeatherFetchError(&errCode, &errStr, WEATHER_ERR_PAYLOAD_READ,
+                               "ошибка сохранения ответа");
+        } else {
+          setWeatherFetchError(&errCode, &errStr, WEATHER_ERR_BAD_DATA,
+                               "сервер вернул пустой ответ");
+        }
       }
-      if (errCode == 0) errCode = -1;
+      if (errCode == 0) errCode = WEATHER_ERR_UNKNOWN;
       DEBUG(SIMBOL_ERR, "[VISUALCROSSING] Stream decode failed: ", errStr);
       DEBUG(SIMBOL_ERR, "[VISUALCROSSING] HTTP body total: ", bodyTotal, " bytes");
       return false;
@@ -6185,17 +6405,29 @@ bool ReceiveVisualCrossingWeather(WiFiClient& client, bool print, int16_t& errCo
     bool ok = decoder.finish();
     printHeap("[VISUALCROSSING] после разбора JSON");
     if (!ok) {
-      if (errCode == 0) errCode = -1;
-      if (!errStr.length()) errStr = "Visual Crossing: ошибка разбора ответа";
+      if (decoder.failed() && errCode == -1) {
+        String detail = decoder.errorText() ? String(decoder.errorText()) : errStr;
+        bool badData = detail.indexOf("отсутствует") >= 0 ||
+                       detail.indexOf("нет ") >= 0 ||
+                       detail.indexOf("invalid") >= 0;
+        setWeatherFetchError(&errCode, &errStr,
+                             badData ? WEATHER_ERR_BAD_DATA : WEATHER_ERR_JSON_PARSE,
+                             detail.c_str());
+      } else if (errCode == 0) {
+        setWeatherFetchError(&errCode, &errStr, WEATHER_ERR_JSON_PARSE,
+                             decoder.errorText() ? decoder.errorText()
+                                                 : "Visual Crossing: ошибка разбора ответа");
+      }
       DEBUG(SIMBOL_ERR, "[VISUALCROSSING] Decode failed: ", errStr);
       return false;
     }
     return true;
   };
 
-  // Запрос №1: только сегодняшний день с почасовым массивом (не более 24 записей).
-  DEBUG(SIMBOL_INFO, "[VISUALCROSSING] Запрос 1/2: current + hourly today");
-  if (!performRequest("today", "current,hours,days", true, true)) return false;
+  // Запрос №1: сегодня и завтра с почасовым массивом, чтобы окно
+  // «текущий час + 24 часа» могло перейти через полночь.
+  DEBUG(SIMBOL_INFO, "[VISUALCROSSING] Запрос 1/2: current + hourly today/tomorrow");
+  if (!performRequest("today/tomorrow", "current,hours,days", true, true)) return false;
 
   // Запрос №2: семь дней. Почасовые записи сохраняются без очистки и повторного разбора.
   DEBUG(SIMBOL_INFO, "[VISUALCROSSING] Запрос 2/2: 7-day daily forecast");
@@ -6276,6 +6508,16 @@ String ConvertTime_HMS(time_t unix_time) {
 
     char buffer[10];
     strftime(buffer, sizeof(buffer), "%H:%M:%S", &timeinfo);
+
+    return String(buffer);
+}
+// 13:22
+String ConvertTime_HM(time_t unix_time) {
+    struct tm timeinfo;
+    gmtime_r(&unix_time, &timeinfo);
+
+    char buffer[6];
+    strftime(buffer, sizeof(buffer), "%H:%M", &timeinfo);
 
     return String(buffer);
 }
